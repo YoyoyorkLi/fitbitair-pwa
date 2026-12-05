@@ -68,7 +68,7 @@ function repo() {
  * business holding that. A 200 from /auth/v1/user is proof enough, and it also
  * catches a revoked session, which a local signature check would not.
  */
-async function callerIsSignedIn(req) {
+export async function callerIsSignedIn(req) {
   const auth = req.headers.authorization || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   if (!token) return false;
