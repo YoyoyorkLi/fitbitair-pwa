@@ -514,7 +514,7 @@ const CLOSE_EDGE_PX = 28;
 // it takes priority -- closing the TOPMOST screen is the only thing "back"
 // can mean when two are stacked.
 const topOverlay = () => (!$("day-picker").hidden ? $("day-picker") : !$("drinks-day").hidden ? $("drinks-day") : !$("workout-day").hidden ? $("workout-day") : !$("detail").hidden ? $("detail") : null);
-const closeTopOverlay = () => (!$("tap-setup").hidden ? closeTapSetup() : !$("day-picker").hidden ? closeDayPicker() : !$("drinks-day").hidden ? closeDrinksDay() : !$("workout-day").hidden ? closeWorkoutDay() : closeDetail());
+const closeTopOverlay = () => (!$("day-picker").hidden ? closeDayPicker() : !$("drinks-day").hidden ? closeDrinksDay() : !$("workout-day").hidden ? closeWorkoutDay() : closeDetail());
 
 // Logged the same way bindScrub's gestures are (see dbg() above): every
 // attempt, not just the ones that end up qualifying. The scrubber bug looked
@@ -711,12 +711,8 @@ async function loadLive() {
   // still well under a megabyte. A failure here just leaves D.all unset and
   // the charts fall back to the 45 loaded nights.
   const allQ = sb.from("night_summary")
-    .select("night,drinks,hrv_rmssd,hrv_baseline,hrv_deep_rmssd,hrv_deep_baseline,rem_min,recovery,sleep_score,sleep_start")
+    .select("night,drinks,hrv_rmssd,hrv_baseline,hrv_deep_rmssd,hrv_deep_baseline,rem_min")
     .order("night", { ascending: false }).limit(5000);
-  // Every drink ever, for the drinks x timing grid and the bedtime planner,
-  // which pair each drink with the sleep after it. Two small columns a row.
-  const allDrinksQ = sb.from("drinks").select("logged_at,std_drinks")
-    .order("logged_at", { ascending: false }).limit(10000);
   const { data: desc, error } = await sb
     .from("night_summary").select("*").order("night", { ascending: false }).limit(45);
   const data = desc ? [...desc].reverse() : desc;
@@ -859,10 +855,6 @@ async function loadLive() {
         dates: all.map((r) => r.night), drinks: all.map((r) => Number(r.drinks || 0)),
         hrv: col("hrv_rmssd"), hrvBaseline: col("hrv_baseline"),
         hrvDeep: col("hrv_deep_rmssd"), hrvDeepBaseline: col("hrv_deep_baseline"), rem: col("rem_min"),
-        recovery: col("recovery"), score: col("sleep_score"),
-        bedAt: all.map((r) => (r.sleep_start ? new Date(r.sleep_start) : null)),
-        drinkRows: ((await allDrinksQ).data || []).slice().reverse()
-          .map((r) => ({ logged_at: new Date(r.logged_at), std_drinks: r.std_drinks })),
       };
     }
   } catch { /* keep the 45-night fallback */ }
@@ -1158,7 +1150,7 @@ $("sync-btn").addEventListener("click", syncNow);
 function updateDayNav(D, i) {
   const latest = i === D.dates.length - 1;
   const d = new Date(D.dates[i] + "T12:00:00");   // noon: no zone can roll it
-  const label = d.toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+  const label = d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
   const s = D.sync;
   const mins = s ? (Date.now() - new Date(s.at).getTime()) / 60000 : NaN;
   const failed = !!s && !s.ok;
@@ -1352,60 +1344,6 @@ function openDrinksDay(i) {
   $("drinks-day").scrollTop = 0;
   primeReadouts($("drinks-day"));
 }
-// ------------------------------------------------------------ NFC tap setup
-// The link is fetched, not built here: TAG_TOKEN stays server-side and
-// /api/tag-link hands it only to a signed-in session.
-const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-async function openTapSetup() {
-  $("tap-setup").hidden = false;
-  $("tap-setup").scrollTop = 0;
-  const body = $("tap-setup-body");
-  let link = null, err = "";
-  if (isDemo || !sb) err = "Demo data. Sign in to see your real link.";
-  else {
-    body.innerHTML = `<p class="note">Loading your link…</p>`;
-    try {
-      const { data } = await sb.auth.getSession();
-      const token = data?.session?.access_token;
-      const res = await fetch("/api/tag-link", { headers: token ? { Authorization: `Bearer ${token}` } : {} });
-      const j = await res.json().catch(() => ({}));
-      if (res.ok) link = j; else err = j.error || `error ${res.status}`;
-    } catch { err = "Couldn't reach the server. Try again."; }
-  }
-  const L = link || { tapUrl: `${location.origin}/api/tap?t=YOUR_TAG_TOKEN&kind=beer`, postUrl: `${location.origin}/api/tap`, token: "YOUR_TAG_TOKEN" };
-  const copyBox = (v) => `<div class="copybox"><code>${esc(v)}</code><button type="button" class="copybtn" data-copy="${esc(v)}">Copy</button></div>`;
-  body.innerHTML = `
-    ${err ? `<p class="note warnnote">${esc(err)}</p>` : ""}
-    <div class="card">
-      <h2>Your tap link</h2>
-      ${copyBox(L.tapUrl)}
-      <p class="note">Tap a sticker with this link on it and Safari opens it and logs a beer. Swap beer at the end for wine, cocktail, shot or double to make a sticker for that drink. Anyone who taps your sticker can see the link, but all it can do is add a drink.</p>
-    </div>
-    <div class="card">
-      <h2>Write it on a sticker</h2>
-      <ol class="steps">
-        <li>Open the NFC Tools app and go to <b>Write</b>.</li>
-        <li>Tap <b>Add a record</b>, pick <b>URL / URI</b>, and paste the link.</li>
-        <li>Tap <b>Write</b> and hold the sticker to the top of your phone.</li>
-      </ol>
-    </div>
-    <div class="card">
-      <h2>Shortcut (better)</h2>
-      <p class="note" style="margin-top:0">Logs the drink in the background with no Safari, and lets you pick the drink each time. Your phone buzzes with "Drink 3 · 11:42 PM".</p>
-      <ol class="steps">
-        <li>Open <b>Shortcuts</b>, go to <b>Automation</b>, tap <b>+</b>, pick <b>NFC</b>, tap <b>Scan</b> and hold the sticker to your phone. Give it a name.</li>
-        <li>Pick <b>Run Immediately</b> and turn off <b>Notify When Run</b>. Tap <b>Next</b>, then <b>New Blank Automation</b>.</li>
-        <li>Add <b>Choose from Menu</b> with the options Beer, Wine, Cocktail, Shot and Double.</li>
-        <li>Under each option add <b>Get Contents of URL</b> with this URL:${copyBox(L.postUrl)}
-          Tap the arrow to open it up. Set <b>Method</b> to POST. Under <b>Headers</b> add the key <b>x-tag-token</b> with this value:${copyBox(L.token)}
-          Set <b>Request Body</b> to JSON and add a text field with the key <b>kind</b> and the value <b>beer</b> (wine, cocktail, shot or double for the other options).</li>
-        <li>After the menu, add <b>Show Notification</b> and set its text to <b>Contents of URL</b>.</li>
-      </ol>
-      <p class="note">Keep the plain link on the sticker too. If the Shortcut ever stops working, tapping still opens it in Safari.</p>
-    </div>`;
-}
-function closeTapSetup() { $("tap-setup").hidden = true; }
-
 function closeDrinksDay() {
   drinksDayIdx = null;
   $("drinks-day").hidden = true;
@@ -1688,22 +1626,14 @@ async function addDrinkNow() {
 // calendar never shows.
 const sickKey = (D) => (isDemo ? D.dates[D.dates.length - 1] : drinkNightOf(new Date(), clockTz()));
 
-// The last 7 evenings, oldest first, ending tonight. Lets a wrong tag be
-// undone (or a forgotten one added) after the night has passed.
-const sickWeek = (D) => {
-  const out = [sickKey(D)];
-  for (let k = 0; k < 6; k++) out.unshift(eveningBefore(out[0]));
-  return out;
-};
-
-async function toggleSickTonight(night = sickKey(DATA)) {
-  const D = DATA;
+async function toggleSickTonight() {
+  const D = DATA, night = sickKey(D);
   const on = D.sickNights.has(night);
   if (!isDemo) {
     const { error } = on
       ? await sb.from("sick_nights").delete().eq("night", night)
       : await sb.from("sick_nights").insert({ night });
-    if (error) return alert(`Could not ${on ? "untag" : "tag"} that night: ${error.message}`);
+    if (error) return alert(`Could not ${on ? "untag" : "tag"} tonight: ${error.message}`);
   }
   if (on) D.sickNights.delete(night); else D.sickNights.add(night);
   render();
@@ -1785,17 +1715,8 @@ $("dash").addEventListener("click", (e) => {
   if (e.target.closest?.("#cal-next")) return stepCalMonth(1);
   if (e.target.closest?.("[data-log-now]")) return addDrinkNow();
   if (e.target.closest?.("[data-sick-toggle]")) return toggleSickTonight();
-  const sickDay = e.target.closest?.("[data-sick-day]");
-  if (sickDay) return toggleSickTonight(sickDay.dataset.sickDay);
   const delNow = e.target.closest?.("[data-del-now]");
   if (delNow) return deleteDrinkById(delNow.dataset.delNow);
-  if (e.target.closest?.("[data-tap-setup]")) return openTapSetup();
-  const cp = e.target.closest?.("[data-copy]");
-  if (cp) {
-    const done = () => { cp.textContent = "Copied"; setTimeout(() => { cp.textContent = "Copy"; }, 1500); };
-    navigator.clipboard?.writeText(cp.dataset.copy).then(done, () => { cp.textContent = "Hold to copy"; });
-    return;
-  }
   const drCell = e.target.closest?.(".calcell[data-drinks-day-idx]");
   if (drCell) return openDrinksDay(Number(drCell.dataset.drinksDayIdx));
   if (e.target.closest?.("#drcal-prev")) return stepDrinksCalMonth(-1);
@@ -1822,7 +1743,6 @@ $("dash").addEventListener("submit", (e) => {
 $("detail-close").addEventListener("click", closeDetail);
 $("workout-day-close").addEventListener("click", closeWorkoutDay);
 $("drinks-day-close").addEventListener("click", closeDrinksDay);
-$("tap-setup-close").addEventListener("click", closeTapSetup);
 $("day-picker-close").addEventListener("click", closeDayPicker);
 // #workout-day can be open OVER #detail (opened from a Strain-detail workout
 // row); closeTopOverlay (defined with bindSwipe above) closes whichever is
@@ -2151,14 +2071,6 @@ function renderWorkoutsTab(D) {
       <button type="button" class="sicknow${sickTonight ? " on" : ""}" data-sick-toggle aria-pressed="${sickTonight}">
         ${sickTonight ? "Sick tonight · logged" : "Sick tonight"}
       </button>
-      <p class="sickweek-hd">Sick nights this week</p>
-      <div class="sickweek">${sickWeek(D).map((n) => {
-        const d = new Date(n + "T12:00:00"), on = D.sickNights.has(n);
-        const wd = d.toLocaleDateString("en-US", { weekday: "short" });
-        const label = d.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
-        return `<button type="button" class="sickday${on ? " on" : ""}" data-sick-day="${n}" aria-pressed="${on}"
-          aria-label="${label}${on ? ", sick" : ""}"><span class="wd">${wd}</span><span class="dn">${d.getDate()}</span></button>`;
-      }).join("")}</div>
     </div>`;
 }
 
@@ -2215,10 +2127,6 @@ function renderDrinksTab(D) {
     </div>` : ""}`;
 
   $("drinks").innerHTML = `
-    <button type="button" class="tapsetup-btn" data-tap-setup aria-label="NFC tap setup">
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
-      Tap link
-    </button>
     <div class="calnav">
       <button class="nav" id="drcal-prev" type="button" aria-label="Previous month">‹</button>
       <p class="calmonth">${monthLabel}</p>
@@ -2314,14 +2222,10 @@ const dayNum = (iso) => { const [y, m, d] = iso.split("-").map(Number); return D
 // which sidesteps timezone arithmetic -- clockOf/civilDay already speak the
 // display zone.
 function alcoholTimingPoints(D, metric) {
-  // Every night ever when the all-time series loaded (live), else the 45
-  // loaded nights (demo, or that query failed).
-  const S = D.all?.bedAt ? D.all : null;
-  const all = (S ? S.drinkRows : D.drinkRows.flat())
+  const all = D.drinkRows.flat()
     .map((r) => ({ at: dayNum(civilDay(r.logged_at)) * 1440 + ch.mins(clockOf(r.logged_at)), std: Number(r.std_drinks) || 1 }))
     .sort((a, b) => a.at - b.at);
-  const src = S || D;
-  const vals = metric === "score" ? src.score : src.recovery;
+  const vals = metric === "score" ? D.score : D.recovery;
   // Nights before drink logging began say nothing about drinking -- no drinks
   // logged there means unrecorded, not sober -- so they sit out of both the
   // sober baseline and the drinking points. The demo has no loggingSince; its
@@ -2329,13 +2233,10 @@ function alcoholTimingPoints(D, metric) {
   const wall = (d) => dayNum(civilDay(d)) * 1440 + ch.mins(clockOf(d));
   const since = D.loggingSince ? wall(D.loggingSince) : all.length ? all[0].at : -Infinity;
   const nights = [];
-  for (let j = 0; j < src.dates.length; j++) {
+  for (let j = 0; j < D.dates.length; j++) {
     if (!ok(vals[j])) continue;
     let bed;
-    if (S) {
-      if (!S.bedAt[j]) continue;
-      bed = wall(S.bedAt[j]);
-    } else if (D.bed_nights) {
+    if (D.bed_nights) {
       // demo fixture: minutes from this row's own midnight, evening-keyed
       if (!ok(D.bed_nights[j])) continue;
       bed = dayNum(D.dates[j]) * 1440 + D.bed_nights[j];
@@ -2362,7 +2263,7 @@ function alcoholTimingPoints(D, metric) {
     const lastClock = ch.clock12(((last.at % 1440) + 1440) % 1440);
     return {
       gapH, drinks, v: n.v, dy: n.v - mean,
-      tip: `${src.dates[n.j]}|${+drinks.toFixed(1)} drinks, last ${lastClock}, bed ${ch.clock12(n.startMin)} (${gapH.toFixed(1)}h later) → ${Math.round(n.v)} (${n.v - mean >= 0 ? "+" : ""}${Math.round(n.v - mean)} vs sober ${Math.round(mean)})`,
+      tip: `${D.dates[n.j]}|${+drinks.toFixed(1)} drinks, last ${lastClock}, bed ${ch.clock12(n.startMin)} (${gapH.toFixed(1)}h later) → ${Math.round(n.v)} (${n.v - mean >= 0 ? "+" : ""}${Math.round(n.v - mean)} vs sober ${Math.round(mean)})`,
     };
   });
   return { pts, sd: sd || 5, mean };
