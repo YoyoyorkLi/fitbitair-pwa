@@ -174,7 +174,7 @@ def sync(days=None, con=None, verbose=False, progress=None):
     (this repo is public, so pulse.db is never persisted anywhere a fork PR
     could read it), so every run is a fresh pull. heart-rate is the only heavy
     type -- ~17k points/day -- and a finished day never changes, so it gets a
-    short window (config.CATCHUP_HR_DAYS); the cheap daily/sleep/steps/exercise
+    short window (config.CATCHUP_HR_DAYS); the cheap daily/sleep/exercise
     types get a full baseline window (config.CATCHUP_HIST_DAYS) so push() can
     still compute a 30-day trailing median. build_rows() keys off the
     heart-rate days, so the short HR window also scopes what reaches Supabase.
@@ -205,11 +205,18 @@ def sync(days=None, con=None, verbose=False, progress=None):
     # (1 day for heart-rate, 90 for the rest -- config.MAX_WINDOW_DAYS).
     tasks = []
     for dt in cfg.DATA_TYPES:
-        span = hr_span if dt == "heart-rate" else hist_span
+        # steps rides with heart-rate: it feeds no baseline, so only the days
+        # being pushed need it.
+        span = hr_span if dt in ("heart-rate", "steps") else hist_span
         step = max(1, min(cfg.MAX_WINDOW_DAYS.get(dt, cfg.DEFAULT_WINDOW_DAYS), span))
         for off in range(0, span, step):
             w0 = end - timedelta(days=span - off)
             w1 = min(w0 + timedelta(days=step), end)
+            # `end` is UTC midnight tonight. Types filtered on a civil date run
+            # a day further: east of Greenwich your local date is already
+            # tomorrow's, and this morning's HRV would be left out for hours.
+            if w1 == end and (cfg.DATA_TYPES[dt][0] == "daily" or "civil_" in cfg.DATA_TYPES[dt][1]):
+                w1 += timedelta(days=1)
             tasks.append((dt, w0, w1))
 
     got = {dt: [] for dt in cfg.DATA_TYPES}
@@ -331,7 +338,8 @@ def synthesize(days=30, seed=7, con=None):
             hr_pts.append({"dataSource": src, "heartRate": {
                 "sampleTime": {"physicalTime":
                                (day + timedelta(seconds=int(i * step_s))
-                                ).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                               "utcOffset": "0s"},
                 "beatsPerMinute": int(round(hr[i]))}})
 
         # The wire format is "count", as a STRING, on per-minute intervals --

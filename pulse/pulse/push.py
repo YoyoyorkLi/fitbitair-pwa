@@ -151,12 +151,21 @@ def _clean(v):
     if isinstance(v, (pd.Timestamp, datetime)):
         if pd.isna(v):
             return None
-        # Naive timestamps are local civil time throughout this codebase.
-        t = v.tz_localize(mx._tz()) if v.tzinfo is None and mx._tz() else v
-        return t.isoformat()
+        # A naive wall-clock time does not say which zone it was in -- those go
+        # through _instant() with their offset.
+        if v.tzinfo is None:
+            raise ValueError("naive timestamp: use _instant()")
+        return v.isoformat()
     if isinstance(v, (np.ndarray, list, tuple)):
         return [_clean(x) for x in v]
     return v
+
+
+def _instant(t, off):
+    """A naive wall-clock time on a known offset -> the UTC instant it was."""
+    if t is None or pd.isna(t):
+        return None
+    return f"{pd.Timestamp(t) - pd.Timedelta(minutes=off):%Y-%m-%dT%H:%M:%S}+00:00"
 
 
 def _curve(hr, day):
@@ -177,13 +186,19 @@ def _curve(hr, day):
     w = hr[(hr["ts"] >= lo) & (hr["ts"] < hi)]
     if w.empty:
         return None
-    g = (w.set_index("ts")["bpm"]
-           .resample(f"{CURVE_BUCKET_SEC}s").mean().dropna())
-    return [[t.strftime("%H:%M"), int(round(b))] for t, b in g.items()]
+    # Flying west repeats a few hours of the clock. Bucket each zone's stretch
+    # on its own and let the later one win, rather than averaging two different
+    # hours into one that never happened.
+    out = {}
+    for _, g in w.groupby((w["off"] != w["off"].shift()).cumsum()):
+        g = g.set_index("ts")["bpm"].resample(f"{CURVE_BUCKET_SEC}s").mean().dropna()
+        out.update({t: int(round(b)) for t, b in g.items()})
+    return [[t.strftime("%H:%M"), out[t]] for t in sorted(out)]
 
 
-def _nadir(hr, start, end):
-    """Lowest heart rate during sleep, and when it arrived.
+def _nadir(w):
+    """Lowest heart rate during sleep, and when it arrived. `w` is that sleep's
+    samples, from mx.on_night_clock().
 
     Not in metrics.py because nothing rendered it before. Time-to-nadir is the
     steadier alcohol signal: on a sober night the floor lands ~90 min after
@@ -192,10 +207,7 @@ def _nadir(hr, start, end):
     Smoothed over 5 minutes first -- the raw 2 s stream has single-sample dips
     that would otherwise win every night and carry no information.
     """
-    if hr is None or hr.empty or pd.isna(start) or pd.isna(end):
-        return None, None
-    w = hr[(hr["ts"] >= start) & (hr["ts"] <= end)]
-    if w.empty:
+    if w is None or w.empty:
         return None, None
     s = w.set_index("ts")["bpm"].resample("60s").mean().dropna()
     if s.empty:
@@ -231,7 +243,7 @@ def _daily_steps(con):
         n = mx._f(b.get("count"))
         if n is None:
             continue
-        d = mx.to_local(iv["startTime"]).date()
+        d = mx.to_local(iv["startTime"], mx.offset_min(iv.get("startUtcOffset"))).date()
         out[d] = out.get(d, 0) + n
     return out
 
@@ -376,6 +388,35 @@ def _off_mornings(since):
     return out
 
 
+def _offset_at(segments, t):
+    """The offset in one row's utc_offsets that covers `t`, or None."""
+    t = pd.Timestamp(t)
+    best = None
+    for a, _, off in segments or []:
+        if best is None or pd.Timestamp(a) <= t:
+            best = off
+    return best
+
+
+_HAS_OFFSETS = {}
+
+
+def _has_offsets(url, key):
+    """Is nights.utc_offsets there yet (migration 005)? PostgREST rejects a whole
+    request that names a missing column, so asking first lets this code ship
+    before the migration without stopping the hourly sync."""
+    if url not in _HAS_OFFSETS:
+        try:
+            _request(url, key, "/rest/v1/nights?select=utc_offsets&limit=1", method="GET")
+            _HAS_OFFSETS[url] = True
+        except RuntimeError as e:
+            if "utc_offsets" not in str(e):
+                raise
+            print("warning: nights.utc_offsets is missing -- run sql/migrations/005_utc_offsets.sql")
+            _HAS_OFFSETS[url] = False
+    return _HAS_OFFSETS[url]
+
+
 def _stored_history(since):
     """Overnight-HR series for nights already in Supabase, from `since` on:
     (minutes to nadir, nadir bpm, settle minutes), each {night -> value}.
@@ -393,6 +434,7 @@ def _stored_history(since):
     if not url or not key:
         return empty
     path = ("/rest/v1/nights?select=night,sleep_start,sleep_end,hr_nadir_at,hr_nadir_bpm,hr_curve"
+            f"{',utc_offsets' if _has_offsets(url, key) else ''}"
             f"&night=gte.{since - pd.Timedelta(days=1):%Y-%m-%d}&order=night")
     try:
         rows = _request(url, key, path, method="GET") or []
@@ -415,8 +457,12 @@ def _stored_history(since):
             parts = [c for c in (curves.get(night - pd.Timedelta(days=1)), curves.get(night))
                      if c is not None and not c.empty]
             if parts:
+                # The clock that row's curve was stored on. Rows from before
+                # utc_offsets existed were all stored on PULSE_TZ.
+                off = _offset_at(r.get("utc_offsets"), r["sleep_end"])
                 v = mx.settle_minutes(pd.concat(parts).sort_index(),
-                                      mx.to_local(r["sleep_start"]), mx.to_local(r["sleep_end"]))
+                                      mx.to_local(r["sleep_start"], off),
+                                      mx.to_local(r["sleep_end"], off))
                 if v is not None:
                     settle[night] = v
     return mins, floor, settle
@@ -488,15 +534,15 @@ def build_rows(con=None):
     for _, r in m.iterrows():
         night = pd.Timestamp(r["date"])
         start, end = r.get("start"), r.get("end")
-        nb, na = _nadir(hr, start, end)
+        off = by_night[night]["off"] if night in by_night else 0
+        w = mx.on_night_clock(hr, start, end, off)
+        nb, na = _nadir(w)
         mtn = None
         if na is not None and not pd.isna(start):
             mtn = float((pd.Timestamp(na) - pd.Timestamp(start)).total_seconds() / 60)
         nadir[night] = (nb, na, mtn)
-        if hr is not None and not hr.empty and not pd.isna(start) and not pd.isna(end):
-            w = hr[(hr["ts"] >= start) & (hr["ts"] <= end)]
-            v = mx.settle_minutes(w.set_index("ts")["bpm"].resample("60s").mean(), start, end) \
-                if not w.empty else None
+        if w is not None and not w.empty:
+            v = mx.settle_minutes(w.set_index("ts")["bpm"].resample("60s").mean(), start, end)
             if v is not None:
                 settle_series[night] = v
     nadir_min_series = {k: v[2] for k, v in nadir.items() if v[2] is not None}
@@ -524,6 +570,7 @@ def build_rows(con=None):
         night_obj = by_night.get(night)
         start, end = r.get("start"), r.get("end")
         nadir_bpm, nadir_at, _nadir_mtn = nadir[night]
+        off = night_obj["off"] if night_obj else 0
 
         st = skin_temp.get(night)                       # (nightly, baseline, sd) | None
         sb = spo2_bnd.get(night)                        # (lower_pct, sd_pct) | None
@@ -559,8 +606,8 @@ def build_rows(con=None):
             "steps": _clean(steps.get(night.date())),
             "workouts": workouts.get(night.date()) or None,
             "naps": naps.get(night.date()) or None,
-            "sleep_start": _clean(start),
-            "sleep_end": _clean(end),
+            "sleep_start": _instant(start, off),
+            "sleep_end": _instant(end, off),
             "total_sleep_min": _clean(r.get("asleep")),
             "rem_min": _clean(r.get("rem")),
             "deep_min": _clean(r.get("deep")),
@@ -576,9 +623,10 @@ def build_rows(con=None):
             "zone_min": [int(round(_clean(r.get(f"z{i}")) or 0)) for i in range(1, 6)],
             "stages": _stages(night_obj),
             "hr_nadir_bpm": _clean(nadir_bpm),
-            "hr_nadir_at": _clean(nadir_at),
+            "hr_nadir_at": _instant(nadir_at, off),
             "hr_nadir_min_baseline": _clean(_baseline(nadir_min_series, night)),
             "hr_curve": _curve(hr, night),
+            "utc_offsets": mx.zone_segments(hr[hr["day"] == night]),
         })
     # int columns in Postgres reject 374.5
     for row in rows:
@@ -628,6 +676,8 @@ def push(rows=None, verbose=True):
 
     ok, msg = True, f"{len(rows)} nights"
     try:
+        if not _has_offsets(url, key):
+            rows = [{k: v for k, v in r.items() if k != "utc_offsets"} for r in rows]
         # merge-duplicates makes this an upsert on the night primary key.
         _request(url, key, "/rest/v1/nights", rows, "POST",
                  prefer="resolution=merge-duplicates,return=minimal")

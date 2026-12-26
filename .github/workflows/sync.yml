@@ -11,7 +11,7 @@ name: sync
 # `pulse push sync` (== ingest.sync() catch-up + push):
 #   - pulls only ~5 days of heart-rate (a finished day never changes, and HR is
 #     the only heavy type -- ~17k points/day)
-#   - pulls a full ~35-day baseline window of the cheap daily/sleep/steps types
+#   - pulls a full ~35-day baseline window of the cheap daily/sleep types
 #     so push() can still compute a 30-day trailing median
 #   - runs every request concurrently
 #   - build_rows() keys off the heart-rate days, so only those ~5 nights reach
@@ -38,6 +38,10 @@ on:
         description: "Re-pull 120 days and re-push every night (metrics.py change / repair)"
         type: boolean
         default: false
+      days:
+        description: "Recompute just the last N days (e.g. 10). Blank = normal run"
+        type: string
+        default: ""
 
 jobs:
   sync:
@@ -91,6 +95,7 @@ jobs:
           GH_CLIENT_ID: ${{ secrets.GH_CLIENT_ID }}
           GH_CLIENT_SECRET: ${{ secrets.GH_CLIENT_SECRET }}
           PULSE_TZ: ${{ secrets.PULSE_TZ }}
+          PULSE_HR_DAYS: ${{ inputs.days }}
           # config.py's hrmax (Tanaka: 208 - 0.7*age) feeds strain, zone
           # bounds and every Karvonen threshold -- a runner has no local
           # pulse/.env to read this from, so without it every scheduled run

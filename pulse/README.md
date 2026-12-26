@@ -36,8 +36,9 @@ How each is calculated — with the constants and the research behind them — i
 
 - **Credentials live in `.env`**, written once by `setup` with `chmod 600` and
   covered by `.gitignore`. Nothing to export per shell.
-- **Timezone-correct.** The API returns UTC instants; aggregation happens in
-  local civil time. Without this a Chicago evening lands on the next UTC day.
+- **Timezone-correct, anywhere.** The API returns UTC instants stamped with the
+  offset you were at; aggregation happens in that local civil time, so trips need
+  no setting change. `PULSE_TZ` is home, for a point with no stamp. Without this a Chicago evening lands on the next UTC day.
 - **Query windows chunked** to Google's caps: 14 days for heart-rate, 90 for
   the rest. Verified up to a 365-day sync.
 - **Schema-drift tolerant.** Daily metrics fall back to the single numeric

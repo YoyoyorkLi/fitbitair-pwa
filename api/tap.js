@@ -14,7 +14,7 @@
 
 import { db } from "../lib/db.js";
 import { checkTag } from "../lib/tag-auth.js";
-import { drinkNight, localClock, DEFAULT_TZ } from "../lib/night.js";
+import { drinkNight, localClock, currentZone } from "../lib/night.js";
 
 // Standard drinks per kind. Lives on the server so the Shortcut's menu stays
 // dumb -- it sends a word, not a number, and the science is defined in one
@@ -51,10 +51,11 @@ export default async function handler(req, res) {
   // clock reading or a tap at 03:59:59.9 can be filed under a night its own
   // timestamp contradicts.
   const now = new Date();
-  const night = drinkNight(now, DEFAULT_TZ);
 
   try {
     const sb = db();
+    const zone = await currentZone(sb, now);
+    const night = drinkNight(now, zone);
 
     const since = new Date(now.getTime() - DEDUPE_SECONDS * 1000).toISOString();
     // Scoped by night as well as kind and time: within 15s of the 4am cut, a
@@ -90,7 +91,7 @@ export default async function handler(req, res) {
       .eq("night", night);
     if (cErr) throw cErr;
 
-    const line = `Drink ${count} · ${localClock(now, DEFAULT_TZ)}`;
+    const line = `Drink ${count} · ${localClock(now, zone)}`;
     return wantsHtml
       ? sendPage(res, 200, line, count, night)
       : send(res, false, 200, line);

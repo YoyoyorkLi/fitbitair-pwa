@@ -14,6 +14,8 @@
 
 import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.58.0/+esm";
 import * as ch from "./charts.js";
+import { NIGHT_CUTOFF_H, clockOf, civilDay, time12, monthDay, nightOf, instantOn,
+         offsetAt, setHome, setZones, useDeviceZone } from "./zone.js";
 
 // The offline preview (build-preview.mjs) inlines the fixture here rather
 // than serving a file, so the same code path runs in both.
@@ -175,11 +177,6 @@ let dayIdx = -1;
 // viewBox at exactly this so 1 unit = 1 real pixel. See the header comment
 // there for why that matters more than it sounds like it should.
 let W = 680;
-
-// The 4am night boundary and every clock label are computed in this zone. It
-// comes from the server (PULSE_TZ) so the browser's own zone -- which is wrong
-// the moment you travel -- never decides which night a drink belongs to.
-let tz = "America/Chicago";
 
 // --------------------------------------------------------------- geometry
 // .card is 18px of padding plus a 1px border on each side. Measuring #dash
@@ -583,7 +580,7 @@ async function boot() {
     try {
       const cfg = await fetch("/api/config").then((r) => r.json());
       if (!cfg.error) {
-        if (cfg.tz) tz = cfg.tz;
+        setHome(cfg.tz);
         // Deliberately a second, cache-busted request rather than reading
         // cfg.commit: /api/config sets max-age=3600 (its own header beats
         // vercel.json's no-store), so the cached copy could report an
@@ -604,6 +601,7 @@ async function boot() {
   }
 
   isDemo = true;
+  useDeviceZone();
   DATA = normalize(await demoData());
   render();
 }
@@ -717,6 +715,7 @@ async function loadLive() {
     .from("night_summary").select("*").order("night", { ascending: false }).limit(45);
   const data = desc ? [...desc].reverse() : desc;
   if (error || !data?.length) return null;
+  setZones(data);   // before anything below turns an instant into a clock time
 
   // Number(null) is 0, not NaN -- a bare Number() on a not-yet-computed column
   // (today's sleep score before tonight has happened) would read as a real
@@ -795,26 +794,23 @@ async function loadLive() {
     const from = new Date(`${D.dates[0]}T12:00:00Z`);
     from.setUTCDate(from.getUTCDate() - 2);
     const { data: rows } = await sb
-      .from("drinks").select("id,logged_at,std_drinks")
+      .from("drinks").select("id,logged_at,std_drinks,night")
       .gte("logged_at", from.toISOString()).order("logged_at");
     const byDay = {};
     for (const r of rows || []) {
       const at = new Date(r.logged_at);
-      const day = at.toLocaleDateString("en-CA", { timeZone: tz });   // YYYY-MM-DD
-      (byDay[day] ||= []).push({ id: r.id, logged_at: at, std_drinks: r.std_drinks });
+      (byDay[civilDay(at)] ||= []).push({ id: r.id, logged_at: at, std_drinks: r.std_drinks, night: r.night });
     }
     D.drinkRows = D.dates.map((d) => byDay[d] || []);
-    D.drinkTimes = D.drinkRows.map((day) => day.map((r) => r.logged_at.toLocaleTimeString("en-GB", {
-      hour: "2-digit", minute: "2-digit", timeZone: tz,
-    })));
+    D.drinkTimes = D.drinkRows.map((day) => day.map((r) => clockOf(r.logged_at)));
 
-    // Tonight = drinks in the CURRENT 4am drinking-night (drinkNightOf), which
+    // Tonight = drinks in the CURRENT 4am drinking-night (nightOf), which
     // is what the tap endpoint counts. Kept separate from D.drinkRows because
     // that array is indexed by D.dates and today isn't in it until the sync
     // catches up.
-    const tn = drinkNightOf(new Date(), tz);
+    const tn = nightOf(new Date());
     D.tonight = (rows || [])
-      .filter((r) => drinkNightOf(new Date(r.logged_at), tz) === tn)
+      .filter((r) => r.night === tn)
       .map((r) => ({ id: r.id, logged_at: new Date(r.logged_at), std_drinks: r.std_drinks }));
 
     // The first drink ever logged, not just the first in this window: a night
@@ -880,14 +876,13 @@ const STALE_MIN = 100;
 function hypnoFrom(row) {
   if (!Array.isArray(row.stages) || !row.stages.length || !row.sleep_start) return null;
   const segs = row.stages;
-  const start = new Date(row.sleep_start).toLocaleTimeString("en-GB", {
-    hour: "2-digit", minute: "2-digit", timeZone: tz,
-  });
+  // Both ends on the clock you woke up to, the same one the sync filed it under.
+  const start = clockOf(row.sleep_start, offsetAt(row.sleep_end || row.sleep_start));
   // Sourced from the SAME row the ribbon is drawn from, not a separate lookup
   // -- night_summary computes min_to_nadir server-side, already in the ribbon's
   // own minutes-from-sleep-start coordinate space, so no re-deriving here.
   return {
-    start, span: Math.max(...segs.map((s) => s.b)), segs,
+    start, span: Math.max(...segs.map((s) => s.b)), segs, at: new Date(row.sleep_start),
     nadirMin: row.min_to_nadir == null ? NaN : Number(row.min_to_nadir),
     nadirBpm: row.hr_nadir_bpm == null ? NaN : Number(row.hr_nadir_bpm),
   };
@@ -1354,22 +1349,21 @@ function closeDrinksDay() {
 // carries the calendar date it actually happened on: "1:30 AM  Sep 7" under
 // Sep 6. Without it the list reads as though the clock ran backwards.
 const drinkRow = (r, nightISO) => `<div class="drinkrow">
-    <span class="wtime">${r.logged_at.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}${
+    <span class="wtime">${time12(r.logged_at)}${
       civilDay(r.logged_at) === nightISO ? ""
-        : `<span class="wday">${r.logged_at.toLocaleDateString("en-US", { month: "short", day: "numeric" })}</span>`}</span>
+        : `<span class="wday">${monthDay(r.logged_at)}</span>`}</span>
     <button type="button" class="drdel" data-del-drink="${r.id}" aria-label="Delete this drink">×</button>
   </div>`;
 
 // Defaults the add-form's time to now ONLY when the opened night is the one in
-// progress right now (the 4am drinking night, in PULSE_TZ) -- not merely the
+// progress right now (the 4am drinking night, on the phone's clock) -- not merely the
 // newest loaded night, which is yesterday's whenever the sleep sync is lagging.
 // "Now" on last night's sheet was silently misdating drinks by a day. Any other
 // night defaults to 9pm. At 1am this is still LAST evening's night, so the
 // default is 01:00 and drinkTimestamp puts it on the right side of midnight.
 function defaultDrinkTime(D, i) {
-  const tonight = drinkNightOf(new Date(), clockTz());
-  const at = D.dates[i] === tonight ? new Date() : new Date(`${D.dates[i]}T21:00:00`);
-  return `${pad2(at.getHours())}:${pad2(at.getMinutes())}`;
+  const now = new Date();
+  return D.dates[i] === nightOf(now) ? clockOf(now) : "21:00";
 }
 
 function renderDrinksDayBody() {
@@ -1394,7 +1388,7 @@ function renderDrinksDayBody() {
         // line -- a single row ran off the edge past ~4 drinks.
         ch.hrIntraday(W, { curve, drinks: D.nightTimes[i], session: true, hrmax: D.hrmax, rhr: D.rhr[i] }),
         rows.length
-          ? rows.map((r, k) => `Drink ${k + 1}: ${r.logged_at.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`).join("<br>")
+          ? rows.map((r, k) => `Drink ${k + 1}: ${time12(r.logged_at)}`).join("<br>")
           : "")
       : ""}
     ${curve ? drinkingHrStats(D, i, curve) : ""}
@@ -1482,22 +1476,10 @@ function nextMorning(D, i) {
 // The add-form's night plus a plain wall-clock time. A night is the evening it
 // started, and the small hours belong to it: "1:30" on Sep 6's sheet is 1:30 AM
 // on Sep 7. Anything before the cutoff therefore lands on the NEXT civil day --
-// without that, "1:30" on Sep 6 would be Sep 6 1:30 AM, which drinkNightOf files
+// without that, "1:30" on Sep 6 would be Sep 6 1:30 AM, which nightOf files
 // under Sep 5, and the drink would vanish from the sheet it was added to.
-function drinkTimestamp(nightISO, hhmm) {
-  const [hh, mm] = hhmm.split(":").map(Number);
-  const d = new Date(`${nightISO}T00:00:00`);
-  if (hh < NIGHT_CUTOFF_H) d.setDate(d.getDate() + 1);
-  d.setHours(hh, mm, 0, 0);
-  return d;
-}
-
-// The clock the heart-rate curves are stored on: PULSE_TZ for live data. The
-// demo fixture's timestamps are zoneless wall time, so there the browser's own
-// zone IS the fixture's (an undefined timeZone means "the browser's").
-const clockTz = () => (isDemo ? undefined : tz);
-const clockOf = (d) => d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: clockTz() });
-const civilDay = (d) => d.toLocaleDateString("en-CA", { timeZone: clockTz() });
+// The time is read on the clock of wherever that night was (zone.js).
+const drinkTimestamp = instantOn;
 
 // The Drinks calendar's grouping: by drinking night (drinks.night), so 9pm and
 // 1am of one session share a cell -- the evening it started. Indexed by D.dates
@@ -1510,7 +1492,7 @@ function groupByNight(D) {
   const at = new Map(D.dates.map((d, i) => [d, i]));
   D.nightRows = D.dates.map(() => []);
   D.nightTimes = []; D.nightFirst = []; D.nightLast = [];
-  for (const r of D.drinkRows.flat()) D.nightRows[at.get(drinkNightOf(r.logged_at, clockTz()))]?.push(r);
+  for (const r of D.drinkRows.flat()) D.nightRows[at.get(r.night ?? nightOf(r.logged_at))]?.push(r);
   D.nightRows.forEach((_, i) => refreshNight(D, i));
 }
 
@@ -1521,25 +1503,6 @@ function refreshNight(D, i) {
   D.nightTimes[i] = day.map((r) => clockOf(r.logged_at));
   D.nightFirst[i] = day.length ? day[0].logged_at : null;
   D.nightLast[i] = day.length ? day[day.length - 1].logged_at : null;
-}
-
-// Mirrors drinkNight() in lib/night.js and drink_night() in sql/schema.sql --
-// public/app.js can't import lib/ (Vercel only serves public/ as static
-// files). The drinks table needs the actual drinking-NIGHT bucket written
-// alongside every drink -- the dose-response fit and "N drinks the night
-// before" are scoped to it -- and the Drinks calendar now groups by it too.
-// All four places share this cutoff; it moves together or not at all.
-const NIGHT_CUTOFF_H = 4;
-function drinkNightOf(at, tzName) {
-  const fmt = new Intl.DateTimeFormat("en-CA", {
-    timeZone: tzName, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-  });
-  const p = {};
-  for (const part of fmt.formatToParts(at)) if (part.type !== "literal") p[part.type] = part.value;
-  if (p.hour === "24") p.hour = "00";
-  const wall = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
-  return new Date(wall - NIGHT_CUTOFF_H * 3600_000).toISOString().slice(0, 10);
 }
 
 // Re-derive the civil-day drink fields the Day-tab chart reads (marker times)
@@ -1569,7 +1532,7 @@ async function addDrink(i, hhmm) {
     return render();
   }
   const { error } = await sb.from("drinks").insert({
-    logged_at: at.toISOString(), night: drinkNightOf(at, tz), kind: MANUAL_DRINK_KIND, std_drinks: MANUAL_DRINK_STD, source: "manual",
+    logged_at: at.toISOString(), night: D.dates[i], kind: MANUAL_DRINK_KIND, std_drinks: MANUAL_DRINK_STD, source: "manual",
   });
   if (error) return alert(`Could not add drink: ${error.message}`);
   const live = await loadLive();
@@ -1609,7 +1572,7 @@ async function addDrinkNow() {
     return render();
   }
   const { error } = await sb.from("drinks").insert({
-    logged_at: at.toISOString(), night: drinkNightOf(at, tz),
+    logged_at: at.toISOString(), night: nightOf(at),
     kind: MANUAL_DRINK_KIND, std_drinks: MANUAL_DRINK_STD, source: "manual",
   });
   if (error) return alert(`Could not log drink: ${error.message}`);
@@ -1624,7 +1587,7 @@ async function addDrinkNow() {
 // Tonight's evening key. The demo's nights are a fixed September, so there
 // "tonight" is its newest night -- otherwise a tag would land on a date the
 // calendar never shows.
-const sickKey = (D) => (isDemo ? D.dates[D.dates.length - 1] : drinkNightOf(new Date(), clockTz()));
+const sickKey = (D) => (isDemo ? D.dates[D.dates.length - 1] : nightOf(new Date()));
 
 async function toggleSickTonight() {
   const D = DATA, night = sickKey(D);
@@ -1665,12 +1628,12 @@ async function refreshTonight() {
     const from = new Date();
     from.setUTCDate(from.getUTCDate() - 2);
     const { data: rows, error } = await sb
-      .from("drinks").select("id,logged_at,std_drinks")
+      .from("drinks").select("id,logged_at,std_drinks,night")
       .gte("logged_at", from.toISOString()).order("logged_at");
     if (error) return;
-    const tn = drinkNightOf(new Date(), tz);
+    const tn = nightOf(new Date());
     const next = (rows || [])
-      .filter((r) => drinkNightOf(new Date(r.logged_at), tz) === tn)
+      .filter((r) => r.night === tn)
       .map((r) => ({ id: r.id, logged_at: new Date(r.logged_at), std_drinks: r.std_drinks }));
     // Re-render even when nothing changed: the bedtime planner's first row is
     // "if you went to bed now", which moves with the clock.
@@ -2117,7 +2080,6 @@ function renderDrinksTab(D) {
   // "Log a drink now" + tonight's running list. Independent of the calendar
   // below (and of D.dates) so it works before tonight has synced.
   const tn = (D.tonight || []).slice().sort((a, b) => a.logged_at - b.logged_at);
-  const time12 = (d) => d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
   const nowBlock = `
     ${tn.length ? `<div class="nowlist">
       <p class="nowhd">Tonight — <b>${tn.length}</b></p>
@@ -2218,37 +2180,36 @@ const dayNum = (iso) => { const [y, m, d] = iso.split("-").map(Number); return D
 // Pairs each night's sleep with the drinks before it BY TIMESTAMP, not by index:
 // nightRows[i] is the evening that starts on dates[i] while the sleep it wrecked
 // is the row dated the next morning, and the demo fixture doesn't follow that
-// offset. Both sides are put on one wall-clock minute line (day * 1440 + clock),
-// which sidesteps timezone arithmetic -- clockOf/civilDay already speak the
-// display zone.
+// offset. Both sides are put on one minute line: real instants for live data, so
+// a flight between the last drink and bed can't bend the gap. The demo's bed
+// times are wall-clock only (day * 1440 + clock), so there both sides are.
 function alcoholTimingPoints(D, metric) {
+  const line = (d) => (D.bed_nights ? dayNum(civilDay(d)) * 1440 + ch.mins(clockOf(d)) : +d / 60000);
   const all = D.drinkRows.flat()
-    .map((r) => ({ at: dayNum(civilDay(r.logged_at)) * 1440 + ch.mins(clockOf(r.logged_at)), std: Number(r.std_drinks) || 1 }))
+    .map((r) => ({ at: line(r.logged_at), clock: ch.mins(clockOf(r.logged_at)), std: Number(r.std_drinks) || 1 }))
     .sort((a, b) => a.at - b.at);
   const vals = metric === "score" ? D.score : D.recovery;
   // Nights before drink logging began say nothing about drinking -- no drinks
   // logged there means unrecorded, not sober -- so they sit out of both the
   // sober baseline and the drinking points. The demo has no loggingSince; its
   // first fixture drink stands in.
-  const wall = (d) => dayNum(civilDay(d)) * 1440 + ch.mins(clockOf(d));
-  const since = D.loggingSince ? wall(D.loggingSince) : all.length ? all[0].at : -Infinity;
+  const since = D.loggingSince ? line(D.loggingSince) : all.length ? all[0].at : -Infinity;
   const nights = [];
   for (let j = 0; j < D.dates.length; j++) {
     if (!ok(vals[j])) continue;
-    let bed;
+    let bed, startMin;
     if (D.bed_nights) {
       // demo fixture: minutes from this row's own midnight, evening-keyed
       if (!ok(D.bed_nights[j])) continue;
       bed = dayNum(D.dates[j]) * 1440 + D.bed_nights[j];
+      startMin = ((bed % 1440) + 1440) % 1440;
     } else {
       const hyp = D.hypnos[j];
       if (!hyp) continue;
-      // A start after noon is the previous evening; a small hour is after midnight.
-      const sm = ch.mins(hyp.start);
-      bed = (dayNum(D.dates[j]) - (sm >= 720 ? 1 : 0)) * 1440 + sm;
+      bed = line(hyp.at);
+      startMin = ch.mins(hyp.start);
     }
     if (bed < since) continue;
-    const startMin = ((bed % 1440) + 1440) % 1440;
     const mine = all.filter((d) => d.at <= bed && d.at >= bed - TIMING_LOOKBACK_MIN);
     nights.push({ j, v: vals[j], mine, bed, startMin });
   }
@@ -2260,7 +2221,7 @@ function alcoholTimingPoints(D, metric) {
     const drinks = n.mine.reduce((a, d) => a + d.std, 0);
     const last = n.mine[n.mine.length - 1];
     const gapH = (n.bed - last.at) / 60;
-    const lastClock = ch.clock12(((last.at % 1440) + 1440) % 1440);
+    const lastClock = ch.clock12(last.clock);
     return {
       gapH, drinks, v: n.v, dy: n.v - mean,
       tip: `${D.dates[n.j]}|${+drinks.toFixed(1)} drinks, last ${lastClock}, bed ${ch.clock12(n.startMin)} (${gapH.toFixed(1)}h later) → ${Math.round(n.v)} (${n.v - mean >= 0 ? "+" : ""}${Math.round(n.v - mean)} vs sober ${Math.round(mean)})`,
@@ -2334,7 +2295,6 @@ function bedPlanner(D, tn) {
   const fit = fitDrinkGap(pts);
   const drinks = tn.reduce((a, r) => a + (Number(r.std_drinks) || 1), 0);
   const last = tn[tn.length - 1].logged_at;
-  const time12 = (d) => d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
   const sub = `${+drinks.toFixed(1)} drink${drinks === 1 ? "" : "s"} · last ${time12(last)}`;
   if (!fit) {
     return `<div class="card planner"><h2>Bedtime planner</h2>
@@ -2599,7 +2559,7 @@ $("signin-form")?.addEventListener("submit", async (e) => {
   }
   const live = await loadLive();
   if (live) DATA = normalize(live);
-  else { isDemo = true; DATA = normalize(await demoData()); }
+  else { isDemo = true; useDeviceZone(); DATA = normalize(await demoData()); }
   render();
 });
 

@@ -594,6 +594,7 @@ night.
 | `400` mentioning query range | Window too large | Already chunked (1 day HR, 30 others). Report it if you see this. |
 | `429` | Rate limited | Wait a minute. Limit is 300 req/min; a sync uses ~14. |
 | Evening workouts on the wrong day | Timezone unset | `PULSE_TZ` in `.env`, or `PULSE_TZ` repo secret for CI |
+| Times still on the old clock after a flight | The band has not synced to the phone since landing | Open Google Health to sync it; the next hourly run picks it up. Leave `PULSE_TZ` on home |
 | PWA shows the demo when you expect your data | Not signed in, or the sync hasn't populated anything | Sign in (Supabase → Authentication → Users); check `sync_state` |
 | Push `400` naming a column | Schema out of date | Run `sql/schema.sql` on a fresh project, or the migration in `sql/migrations/` |
 

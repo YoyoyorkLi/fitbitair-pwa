@@ -85,6 +85,10 @@ STRAIN_CEILING_LOAD_CAP = {1: 11.0, 2: 8.0}
 # The API returns every point as a UTC instant. Without a zone, a Chicago
 # evening (UTC-5) lands on the following UTC day and every evening workout is
 # filed under tomorrow. None = auto-detect from the OS.
+#
+# This is HOME, not "where you are". Google stamps each point with the offset
+# it was recorded at and metrics.py uses that, so travel needs no change here;
+# PULSE_TZ only covers a point that arrives without a stamp.
 TIMEZONE = os.getenv("PULSE_TZ") or None
 
 # Which devices' readings count. Google Health merges every source on the
@@ -130,7 +134,13 @@ SCOPES = [
 # Google caps a single query window: 14 days for heart-rate and other
 # high-volume types, 90 days for the rest. Stay well under both. 45 keeps the
 # catch-up history window (CATCHUP_HIST_DAYS + 1) to a single request per type.
-MAX_WINDOW_DAYS = {"heart-rate": 1}      # 1/day also keeps pages under the 10k cap
+#
+# steps at 1 because Google drops step records at page breaks: Dec 2026, a
+# 41-day request (four pages) returned 3,589 for a 7,366-step day, and which day
+# came up short moved with the window. A day of steps always fits one page.
+# Heart rate does span pages (~38k/day) but was checked against 2 h windows on
+# three days and loses nothing.
+MAX_WINDOW_DAYS = {"heart-rate": 1, "steps": 1}
 DEFAULT_WINDOW_DAYS = 45
 
 # Catch-up sync (ingest.sync() with no day count -- the hourly CI path). The
@@ -143,8 +153,12 @@ DEFAULT_WINDOW_DAYS = 45
 # HR at 3 covers today + the two prior nights -- enough for a night whose sleep
 # session syncs to Google hours after you wake. Each day is one request, so
 # this is the main lever on wall time.
-CATCHUP_HR_DAYS = 3
-CATCHUP_HIST_DAYS = 35
+#
+# PULSE_HR_DAYS widens the heart-rate window for one run, to recompute the last
+# N days after a fix (the workflow's `days` input) without a full 120-day pull.
+# The cheap types widen with it so the oldest of those days keeps its baseline.
+CATCHUP_HR_DAYS = int(os.getenv("PULSE_HR_DAYS") or 3)
+CATCHUP_HIST_DAYS = CATCHUP_HR_DAYS + 32
 
 # Concurrent Google requests. The catch-up set is ~15 requests, a `push 120`
 # repair ~300; 12 workers clears either in a couple of rounds and stays under

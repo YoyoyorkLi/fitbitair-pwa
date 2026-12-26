@@ -62,32 +62,40 @@ def compute(con=None):
     # Sleep windows (main sleeps AND naps) excluded from strain: overnight
     # heart rate is recovery cost, not training load. Naps count here too --
     # a nap is still not exertion.
-    sleep_iv = [(np.datetime64(pd.Timestamp(n["start"])),
-                 np.datetime64(pd.Timestamp(n["end"]))) for n in nights_all]
+    # In UTC, like the samples they are tested against.
+    sleep_iv = [tuple(np.datetime64(pd.Timestamp(n[k]) - pd.Timedelta(minutes=n["off"]))
+                      for k in ("start", "end")) for n in nights_all]
 
     rows = []
     for day, g in hr_all.groupby("day"):
         base = rhr_map.get(day, fallback_rhr)
-        ts = g["ts"].to_numpy()
+        ts = g["utc"].to_numpy()
         asleep = np.zeros(len(g), dtype=bool)
         for s0, e0 in sleep_iv:
             asleep |= (ts >= s0) & (ts < e0)
         s, load_, zmin = mx.day_strain(g, base, hrmax, asleep)
         rows.append({"date": day, "strain": s, "load": load_, "rhr_used": base,
-                     "n": len(g), **{f"z{i+1}": zmin[i] for i in range(5)}})
+                     "n": len(g), "first": g["ts"].min() - day, **{f"z{i+1}": zmin[i] for i in range(5)}})
     strain_df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
 
     # Drop a truncated leading day. The sync window starts at a UTC instant but
     # days are bucketed in local time, so the oldest local day is usually a
     # few hours long and would plot as a fake rest day. Never drop the newest
     # day: that one is genuinely today, and is labelled "in progress".
+    #
+    # Two tests because the size of the cut depends on the zone. West of
+    # Greenwich the leading day is a sliver; well east of it, it can be most of
+    # a day (14 h in Tokyo), which the count alone would let through to
+    # overwrite the complete row already stored. That day starts hours late.
     if len(strain_df) >= 3:
         med = strain_df["n"].median()
-        while len(strain_df) >= 3 and strain_df.iloc[0]["n"] < 0.4 * med:
+        late = pd.Timedelta(hours=2)
+        while len(strain_df) >= 3 and (strain_df.iloc[0]["n"] < 0.4 * med
+                                       or strain_df.iloc[0]["first"] > late):
             cut = strain_df.iloc[0]["date"]
             strain_df = strain_df.iloc[1:].reset_index(drop=True)
             hr_all = hr_all[hr_all["day"] > cut]
-    strain_df = strain_df.drop(columns=["n"])
+    strain_df = strain_df.drop(columns=["n", "first"])
 
     naps = mx.nap_credit(nights_all, nights)   # sleep debt only; {} if cfg.NAPS_COUNT_TOWARD_DEBT is off
     sf = mx.sleep_series(nights, dict(zip(strain_df["date"], strain_df["strain"])),

@@ -41,8 +41,9 @@
 -- A drink at 4:30am that Sunday would be filed under the night before, giving
 -- one night of the year a phantom drink and its neighbour a missing one.
 --
--- >>> CHANGE THE ZONE if you are not in Chicago. It is also the default in
--- >>> config.py (TIMEZONE) and public/app.js, so a wrong guess is wrong in three places.
+-- >>> The default is HOME. It is also the fallback in lib/night.js and
+-- >>> public/zone.js, which otherwise use the offset you were actually at
+-- >>> (nights.utc_offsets); pass a zone here to do the same for a hand backfill.
 create or replace function drink_night(ts timestamptz, tz text default 'America/Chicago')
 returns date language sql stable as $$
   select ((ts at time zone tz) - interval '4 hours')::date;
@@ -238,6 +239,12 @@ create table public.nights (
   -- Null on a day with none. Migration 003 adds this to an existing database.
   naps            jsonb,
 
+  -- Where the clock stood that day, from Google's stamp on each heart-rate
+  -- sample: [[from, to, minutes east of UTC], ...], one entry per zone. Every
+  -- clock time on the row (hr_curve, workouts, naps) is on it, and the PWA reads
+  -- the timestamps with it. Migration 005 adds this to an existing database.
+  utc_offsets     jsonb,
+
   updated_at      timestamptz not null default now()
 );
 
@@ -377,7 +384,10 @@ select
   n.spo2_sd,
 
   -- Naps (migration 003). Appended at the END, same rule as above.
-  n.naps
+  n.naps,
+
+  -- Time zones (migration 005). Appended at the END, same rule as above.
+  n.utc_offsets
 from public.nights n
 full outer join (
   select night,

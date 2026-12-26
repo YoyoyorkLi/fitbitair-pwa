@@ -102,8 +102,33 @@ def _tz():
     return tz
 
 
-def to_local(x):
-    """UTC (tz-aware or Z-suffixed) -> naive local wall-clock."""
+def offset_min(v):
+    """Google's own zone stamp ("-28800s") -> minutes east of UTC, or None.
+
+    Every point carries the offset of wherever you were when it was recorded.
+    That, not PULSE_TZ, is what makes a trip come out right: PULSE_TZ is home,
+    and only stands in for a point with no stamp."""
+    if not isinstance(v, str) or not v.endswith("s"):
+        return None
+    s = _f(v[:-1])
+    return None if s is None else int(round(s / 60))
+
+
+def home_offset(x):
+    """PULSE_TZ's offset, in minutes, at the UTC instant `x`."""
+    t = pd.Timestamp(x)
+    t = t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    return int((to_local(t) - t.tz_localize(None)).total_seconds() // 60)
+
+
+def to_local(x, off=None):
+    """UTC (tz-aware or Z-suffixed) -> naive local wall-clock.
+
+    `off` is the offset in minutes to use; without one, PULSE_TZ (home)."""
+    if off is not None:
+        t = pd.Timestamp(x)
+        t = t.tz_localize(None) if t.tzinfo is None else t.tz_convert("UTC").tz_localize(None)
+        return t + pd.Timedelta(minutes=off)
     tz = _tz()
     if isinstance(x, pd.Series):
         # ISO8601, not the inferred format: pandas 2 infers one format from the
@@ -177,25 +202,65 @@ def _num(body, *preferred):
 
 
 def normalize_hr(points):
+    """ts   naive wall clock where you were (see offset_min)
+    utc  the same instant, naive UTC -- for durations and for ordering, since
+         the wall clock repeats or skips hours on a travel day
+    off  minutes east of UTC"""
     rows = []
     for p in points:
         b = p.get("heartRate")
         if not b:
             continue
-        t = (b.get("sampleTime") or {}).get("physicalTime")
+        st = b.get("sampleTime") or {}
+        t = st.get("physicalTime")
         v = b.get("beatsPerMinute", b.get("bpm"))
         if t is not None and v is not None:
-            rows.append((t, v))
-    df = pd.DataFrame(rows, columns=["ts", "bpm"])
+            rows.append((t, v, st.get("utcOffset")))
+    df = pd.DataFrame(rows, columns=["ts", "bpm", "off"])
     if df.empty:
         return df
-    df["ts"] = to_local(df["ts"])
+    # ISO8601 for the reason in to_local(). A handful of distinct stamps over
+    # millions of rows, so parse each stamp once.
+    df["utc"] = pd.to_datetime(df["ts"], utc=True, errors="coerce",
+                               format="ISO8601").dt.tz_localize(None)
+    df["off"] = df["off"].map({v: offset_min(v) for v in df["off"].unique()}).astype(float)
+    bare = df["off"].isna()
+    if bare.any():
+        home = to_local(df.loc[bare, "ts"])
+        df.loc[bare, "off"] = (home - df.loc[bare, "utc"]).dt.total_seconds() / 60
+    df["ts"] = df["utc"] + pd.to_timedelta(df["off"], unit="min")
     df["bpm"] = pd.to_numeric(df["bpm"], errors="coerce")
     df = df.dropna()
     # physiological sanity: drop impossible readings rather than let one
     # spurious 250 bpm inflate a whole day's strain
     df = df[(df["bpm"] >= 25) & (df["bpm"] <= 240)]
-    return df.sort_values("ts").drop_duplicates("ts").reset_index(drop=True)
+    df["off"] = df["off"].astype(int)
+    return df.sort_values("utc").drop_duplicates("utc").reset_index(drop=True)
+
+
+def on_night_clock(hr, start, end, off):
+    """The heart-rate samples inside one sleep, on that sleep's own clock.
+
+    A sleep runs on a single offset (normalize_sleep) while the samples each
+    carry their own, so on a red-eye the two disagree partway through. Select by
+    instant, then restate in the sleep's clock."""
+    if hr is None or hr.empty or pd.isna(start) or pd.isna(end):
+        return None
+    d = pd.Timedelta(minutes=off)
+    w = hr[(hr["utc"] >= start - d) & (hr["utc"] <= end - d)]
+    return w.assign(ts=w["utc"] + d)
+
+
+def zone_segments(hr):
+    """[[from, to, offset_min], ...] in UTC ISO strings: where the clock stood
+    across `hr`. One entry on a normal day, one more per zone change."""
+    if hr is None or hr.empty:
+        return None
+    h = hr.sort_values("utc")
+    run = (h["off"] != h["off"].shift()).cumsum()
+    g = h.groupby(run).agg(a=("utc", "first"), b=("utc", "last"), off=("off", "first"))
+    return [[f"{r.a:%Y-%m-%dT%H:%M:%SZ}", f"{r.b:%Y-%m-%dT%H:%M:%SZ}", int(r.off)]
+            for r in g.itertuples()]
 
 
 def normalize_daily(points, key, field):
@@ -227,6 +292,12 @@ def normalize_sleep(points):
         iv = s.get("interval") or {}
         if "startTime" not in iv or "endTime" not in iv:
             continue
+        # One clock for the whole session, the one you woke up on: that is the
+        # day Google files it under, and using both ends' own offsets would
+        # stretch or shrink a sleep that crossed zones.
+        off = offset_min(iv.get("endUtcOffset"))
+        if off is None:
+            off = home_offset(iv["endTime"])
 
         stages = []
         for st in (s.get("stages") or []):
@@ -234,7 +305,7 @@ def normalize_sleep(points):
                 continue
             if st["type"] not in VALID_STAGES:
                 continue                     # unknown enum -> ignore, don't crash
-            a, b = to_local(st["startTime"]), to_local(st["endTime"])
+            a, b = to_local(st["startTime"], off), to_local(st["endTime"], off)
             mins = (b - a).total_seconds() / 60
             if mins <= 0:
                 continue
@@ -244,7 +315,7 @@ def normalize_sleep(points):
         stages.sort(key=lambda x: x["start"])
 
         summ = s.get("summary") or {}
-        start, end = to_local(iv["startTime"]), to_local(iv["endTime"])
+        start, end = to_local(iv["startTime"], off), to_local(iv["endTime"], off)
         if end <= start:
             continue
 
@@ -274,7 +345,7 @@ def normalize_sleep(points):
             for x in stages:
                 stage_min[x["type"]] = stage_min.get(x["type"], 0) + x["mins"]
 
-        out.append({"start": start, "end": end, "stages": stages,
+        out.append({"start": start, "end": end, "off": off, "stages": stages,
                     "asleep": float(asleep), "in_bed": float(in_bed),
                     "awake": float(awake),
                     "latency": float(summ.get("minutesToFallAsleep") or 0),
@@ -311,7 +382,8 @@ def normalize_exercise(points):
         iv = e.get("interval") or {}
         if "startTime" not in iv or "endTime" not in iv:
             continue
-        start, end = to_local(iv["startTime"]), to_local(iv["endTime"])
+        off = offset_min(iv.get("startUtcOffset"))
+        start, end = to_local(iv["startTime"], off), to_local(iv["endTime"], off)
         span_min = (end - start).total_seconds() / 60
         if span_min <= 0 or span_min > MAX_SESSION_MIN:
             continue
@@ -465,7 +537,9 @@ def day_strain(hr_df, rhr, hrmax, asleep=None):
     if hr_df is None or hr_df.empty:
         return 0.0, 0.0, [0.0] * 5
     bpm = hr_df["bpm"].to_numpy(float)
-    ts = hr_df["ts"].to_numpy()
+    # Gaps come from the real instants: on a travel day the wall clock repeats
+    # or skips hours.
+    ts = hr_df["utc" if "utc" in hr_df else "ts"].to_numpy()
     # Each sample covers the interval until the next one (left Riemann sum).
     # The final sample covers nothing measurable, so it is credited 0 -- this
     # attributes exactly the observed span rather than inflating it by one

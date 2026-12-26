@@ -459,6 +459,85 @@ def sleep_series_end_to_end():
     assert drink_scores.max() < calm_scores.mean() - 15, (drink_scores, calm_scores.mean())
 
 
+def _hr_pt(utc, off, bpm=60):
+    return {"heartRate": {"sampleTime": {"physicalTime": utc, "utcOffset": off},
+                          "beatsPerMinute": str(bpm)}}
+
+
+def _hr_span(a, b, off, bpm=60, step="60s"):
+    return [_hr_pt(f"{t:%Y-%m-%dT%H:%M:%SZ}", off, bpm)
+            for t in pd.date_range(a, b, freq=step, inclusive="left")]
+
+
+@case
+def times_follow_google_stamps_not_home():
+    """The real San Jose night of Dec 26 2026: 1:00 AM to 9:31 AM there, which
+    PULSE_TZ=America/Chicago showed as 3:00 to 11:31."""
+    iv = {"startTime": "2026-12-26T09:00:00Z", "startUtcOffset": "-28800s",
+          "endTime": "2026-12-26T17:31:00Z", "endUtcOffset": "-28800s"}
+    n, = mx.normalize_sleep([{"sleep": {"interval": iv, "stages": [
+        {"type": "LIGHT", "startTime": iv["startTime"], "endTime": iv["endTime"]}]}}])
+    assert (str(n["start"]), str(n["end"])) == ("2026-12-26 01:00:00", "2026-12-26 09:31:00"), n
+    assert str(n["stages"][0]["start"]) == "2026-12-26 01:00:00"
+    w, = mx.normalize_exercise([{"exercise": {"exerciseType": "WALKING", "interval": {
+        "startTime": "2026-12-24T03:35:06Z", "startUtcOffset": "-28800s",
+        "endTime": "2026-12-24T04:22:36Z", "endUtcOffset": "-28800s"}}}])
+    assert str(w["start"]) == "2026-12-23 19:35:06", w["start"]
+    # half-hour zones, and east of Greenwich
+    hr = mx.normalize_hr([_hr_pt("2026-12-26T20:00:00Z", "19800s")])
+    assert str(hr["ts"][0]) == "2026-12-27 01:30:00", hr
+
+
+@case
+def a_point_without_a_stamp_falls_back_to_home():
+    was, cfg.TIMEZONE = cfg.TIMEZONE, "America/Chicago"
+    try:
+        hr = mx.normalize_hr([{"heartRate": {"sampleTime": {
+            "physicalTime": "2026-12-26T09:00:00Z"}, "beatsPerMinute": "60"}}])
+        assert str(hr["ts"][0]) == "2026-12-26 03:00:00", hr
+        assert hr["off"][0] == -360
+    finally:
+        cfg.TIMEZONE = was
+
+
+@case
+def a_travel_day_loses_no_load():
+    """Flying west repeats two hours of the clock. Both passes are real waking
+    time, and strain has to count both."""
+    same = _hr_span("2026-12-20 15:00", "2026-12-20 23:00", "-21600s", 120)
+    trip = (_hr_span("2026-12-20 15:00", "2026-12-20 19:00", "-21600s", 120)
+            + _hr_span("2026-12-20 19:00", "2026-12-20 23:00", "-28800s", 120))
+    a = mx.day_strain(mx.normalize_hr(same), 55, 190)
+    hr = mx.normalize_hr(trip)
+    assert mx.day_strain(hr, 55, 190) == a
+    assert [s[2] for s in mx.zone_segments(hr)] == [-360, -480]
+
+
+@case
+def the_curve_keeps_the_later_pass_of_a_repeated_hour():
+    from . import push
+    hr = mx.normalize_hr(_hr_span("2026-12-20 18:00", "2026-12-20 20:00", "-21600s", 60)
+                         + _hr_span("2026-12-20 20:00", "2026-12-20 22:00", "-28800s", 100))
+    c = dict(push._curve(hr, "2026-12-20"))
+    assert c["12:30"] == 100 and c["13:59"] == 100, c     # not 80, the mix
+    assert len(c) == 120
+
+
+@case
+def a_red_eye_keeps_its_length():
+    iv = {"startTime": "2027-01-10T08:00:00Z", "startUtcOffset": "-28800s",
+          "endTime": "2027-01-10T14:00:00Z", "endUtcOffset": "-21600s"}
+    n, = mx.normalize_sleep([{"sleep": {"interval": iv, "stages": [
+        {"type": "LIGHT", "startTime": iv["startTime"], "endTime": iv["endTime"]}]}}])
+    assert n["in_bed"] == 360 and str(n["end"]) == "2027-01-10 08:00:00", n
+    hr = mx.normalize_hr(_hr_span("2027-01-10 07:00", "2027-01-10 11:00", "-28800s")
+                         + _hr_span("2027-01-10 11:00", "2027-01-10 15:00", "-21600s"))
+    w = mx.on_night_clock(hr, n["start"], n["end"], n["off"])
+    assert len(w) == 361 and w["ts"].is_monotonic_increasing, len(w)
+    from . import push
+    assert push._instant(n["start"], n["off"]) == "2027-01-10T08:00:00+00:00"
+
+
 def run():
     failed = 0
     for fn in CASES:
