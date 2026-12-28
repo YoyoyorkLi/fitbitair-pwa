@@ -112,23 +112,30 @@ const napHypno = (n) => n.stages?.length
 
 // One line on the Day tab, under the dials, in the loadbar's own idiom. Taps
 // into the Sleep detail where the naps are drawn.
-function napBar(naps) {
+function napBar(naps, slept) {
   if (!naps.length) return "";
   const total = naps.reduce((a, n) => a + n.min, 0);
-  const what = naps.length === 1 ? `Nap <b>${napTime(naps[0])}</b>` : `<b>${naps.length} naps</b>`;
+  const what = naps.length === 1 ? `${!slept && isShortNight(naps[0]) ? "Short night" : "Nap"} <b>${napTime(naps[0])}</b>` : `<b>${naps.length} naps</b>`;
   return `<button type="button" class="loadbar nap" data-detail="sleep">
     <span class="lb-dot"></span><span class="lb-txt">${what} · ${shortDur(total)} asleep</span></button>`;
 }
 
 // One card per nap, then a single line on how they are counted.
-function napCards(naps) {
+// On a day with no main sleep, one centred before 9am was the night itself, just
+// too short to score. Same rule as _short_night_sessions() in metrics.py.
+const isShortNight = (n) => ch.mins(n.start) + n.in_bed / 2 < 9 * 60;
+
+function napCards(naps, slept) {
   if (!naps.length) return "";
+  const short = slept ? [] : naps.filter(isShortNight);
   return naps.map((n) => {
     const hyp = napHypno(n);
     const parts = [`<b>${shortDur(n.min)}</b> asleep of ${shortDur(n.in_bed)} in bed`];
     if (hyp) parts.push(`deep ${shortDur(stageMin(n, "DEEP"))}`, `REM ${shortDur(stageMin(n, "REM"))}`);
-    return card(`Nap — ${napTime(n)}`, ch.hypnogram(W, hyp, 200), parts.join(" · "));
-  }).join("") + `<p class="note" style="margin:-4px 2px 16px">Naps are shown on their own — they are not part of your sleep time, Sleep Score or recovery. Half their minutes count toward sleep debt.</p>`;
+    return card(`${short.includes(n) ? "Short night" : "Nap"} — ${napTime(n)}`, ch.hypnogram(W, hyp, 200), parts.join(" · "));
+  }).join("") + `<p class="note" style="margin:-4px 2px 16px">${short.length
+    ? "Under 3 hours, so this night has no Sleep Score. All of it counts toward sleep debt."
+    : "Naps are shown on their own — they are not part of your sleep time, Sleep Score or recovery. Half their minutes count toward sleep debt."}</p>`;
 }
 
 // Scrubbable charts get a readout row between the title and the chart: the
@@ -1238,7 +1245,7 @@ function renderDay() {
       ${ringBtn("sleep", t.score, 100, ringCol(t.score, RING_GOOD.sleep), ok(t.score) ? t.score : "—", "Sleep Score", ok(t.asleep) ? hm(t.asleep) : "not yet")}
     </div>
     ${loadBar(t)}
-    ${napBar(D.naps[i] || [])}
+    ${napBar(D.naps[i] || [], ok(t.asleep))}
     ${strip}
     <div class="card"><div class="stats">
       ${stat(ok(t.hrv) ? t.hrv : "—", "HRV ms", recCol)}${stat(ok(t.rhr) ? t.rhr : "—", "RHR bpm")}
@@ -1967,7 +1974,7 @@ function renderDetailBody(kind) {
       ${stat(ok(sn.need) ? hm(sn.need) : "—", "Needed last night")}${stat(ok(sn.score) ? sn.score : "—", "Sleep Score", sn.score >= 80 ? col("good") : col("awake"))}
     </div>${debtBump > 5 ? `<p class="note">Scored against <b>${hm(sn.scoreTarget)}</b> — your ${hm(sn.need)} need plus <b>${hm(debtBump)}</b> because you went in carrying sleep debt. Sleep long or pay the debt down and the same night scores higher.</p>` : ok(tonightNeed) ? `<p class="note">Needed tonight: <b>${hm(tonightNeed)}</b> — a flat 7h baseline${tonightNeed > NEED_MIN ? ", plus a little for today's exertion" : ""}. Carrying debt raises the bar the score is measured against; your 8h goal is the stretch target.</p>` : ""}</div>
     ${card("Hypnogram", ch.hypnogram(W, hyp))}
-    ${napCards(D.naps[i] || [])}
+    ${napCards(D.naps[i] || [], slept)}
     ${card("Heart rate during sleep", ch.hrIntraday(W, { curve: sleepHrCurve(D, sIdx, hyp), hrmax: D.hrmax, rhr: sn.rhr }))}
     ${card(`REM — ${remDays} nights`, ch.sparkline(W, D, D.rem, col("rem"), remDays, "min"))}
     ${card("Stages vs your 30-night baseline", ch.stagesVsBaseline(W, D, sn), "", false)}

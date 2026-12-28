@@ -467,7 +467,7 @@ def nap_sessions(nights_all, mains):
     """Every session main_sleeps() rejected (too short, or the shorter of two on
     a day), oldest first. Sessions under 10 min are dropped as noise (a "21 min,
     8 asleep" wake-up blip). The one definition of "a nap": push.py stores it
-    for the app to draw, and nap_minutes() sums it.
+    for the app to draw, and nap_minutes() sums it (short_nights() excepted).
 
     Google Health also flags these itself (`metadata.nap`), but normalize_sleep()
     does not carry that through -- this rule reproduces it from the data pulse
@@ -478,15 +478,41 @@ def nap_sessions(nights_all, mains):
             if (n["start"], n["end"]) not in main_keys and n["asleep"] >= 10]
 
 
+def _short_night_sessions(nights_all, mains):
+    """Overnight sleep on a day with no main sleep: every session centred
+    between midnight and 9am. main_sleeps() turns these away for being under
+    cfg.MIN_MAIN_SLEEP_MIN, and they are too short to score, but a 2.5 h night
+    before a flight is a short night, not a night that never happened."""
+    main_days = {m["end"].normalize() for m in mains}
+    return [n for n in nap_sessions(nights_all, mains)
+            if n["end"].normalize() not in main_days
+            and (n["start"] + (n["end"] - n["start"]) / 2).hour < 9]
+
+
+def short_nights(nights_all, mains):
+    """{wake date -> minutes asleep} for the nights in _short_night_sessions().
+    Read by sleep debt only. A night with no sleep recorded at all is left out:
+    that is usually a band on the charger, not a night awake."""
+    out = {}
+    for n in _short_night_sessions(nights_all, mains):
+        d = n["end"].normalize()
+        out[d] = out.get(d, 0.0) + float(n["asleep"])
+    return out
+
+
 def nap_minutes(nights_all, mains):
     """Total nap minutes per civil day, keyed by the day each nap STARTED on
-    since a nap is a daytime event.
+    since a nap is a daytime event. Short nights are not naps: they count in
+    full through short_nights(), so they are left out here.
 
     A nap genuinely lowers sleep pressure, which is the case for letting these
     minutes offset debt -- see nap_credit() for where that is, and is not, done.
     """
     out = {}
+    short = {(n["start"], n["end"]) for n in _short_night_sessions(nights_all, mains)}
     for n in nap_sessions(nights_all, mains):
+        if (n["start"], n["end"]) in short:
+            continue
         d = n["start"].normalize()
         out[d] = out.get(d, 0.0) + float(n["asleep"])
     return out
@@ -737,28 +763,60 @@ def _sleep_debt(need, asleep):
     even as the deficit persists. A night OVER need pays down at
     SLEEP_DEBT_SURPLUS_CREDIT rate, and by at most SLEEP_DEBT_SURPLUS_CAP
     minutes: catch-up sleep helps, but one long night can't erase a week.
+
+    It pays down debt that is already there and nothing else. Left over credit
+    is dropped, so a long night while caught up can't hide the next short one.
+    The newest shortfall is paid first, which also means a night's debt depends
+    only on the W nights up to it, however much history the caller holds.
     """
-    deficit = np.asarray(need, float) - np.asarray(asleep, float)
-    contrib = np.where(deficit > 0, deficit,
-                       np.maximum(cfg.SLEEP_DEBT_SURPLUS_CREDIT * deficit,
-                                  -float(cfg.SLEEP_DEBT_SURPLUS_CAP)))
     W = int(cfg.SLEEP_DEBT_WINDOW)
-    out = np.zeros(len(deficit))
-    for i in range(len(deficit)):
-        seg = contrib[max(0, i - W + 1): i + 1][::-1]     # seg[0] = tonight
-        w = (W - np.arange(len(seg))) / W                 # 1.0 .. 1/W
-        out[i] = float(np.clip(np.sum(seg * w), 0.0, cfg.SLEEP_DEBT_CAP_MIN))
+    owed = []                                # [shortfall left], newest first
+    out = np.zeros(len(need))
+    for i, short in enumerate(np.asarray(need, float) - np.asarray(asleep, float)):
+        owed = [max(0.0, short)] + owed[:W - 1]
+        weight = [(W - age) / W for age in range(len(owed))]      # 1.0 .. 1/W
+        credit = min(float(cfg.SLEEP_DEBT_SURPLUS_CAP),
+                     cfg.SLEEP_DEBT_SURPLUS_CREDIT * max(0.0, -short))
+        for age, w in enumerate(weight):
+            paid = min(credit, owed[age] * w)
+            owed[age] -= paid / w
+            credit -= paid
+        out[i] = min(float(cfg.SLEEP_DEBT_CAP_MIN),
+                     sum(m * w for m, w in zip(owed, weight)))
     return out
 
 
-def sleep_series(nights, strain_map, hrv_map=None, rhr_map=None, nap_min=None):
+def debt_ledger(nights, strain_map, nap_min=None, short=None):
+    """What sleep debt is reckoned from, one row per night, indexed by date:
+    need, naps (credited minutes), asleep_total, debt, and debt_in (what you
+    carried INTO the night).
+
+    `short` is short_nights(): nights too short to be a main sleep. They get a
+    row here and nowhere else.
+    """
+    nap_min, asleep = nap_min or {}, dict(short or {})
+    asleep.update({n["end"].normalize(): n["asleep"] for n in nights})
+    rows = []
+    for d in sorted(asleep):
+        prev = strain_map.get(d - pd.Timedelta(days=1), 0.0)
+        need = cfg.SLEEP_NEED_MIN + min(
+            float(cfg.SLEEP_NEED_HARDDAY_MAX), 3.0 * max(0.0, prev - 10))
+        naps = float(nap_min.get(d, 0.0))
+        rows.append((d, need, naps, asleep[d] + naps))
+    out = pd.DataFrame(rows, columns=["date", "need", "naps", "asleep_total"]).set_index("date")
+    out["debt"] = _sleep_debt(out["need"].to_numpy(), out["asleep_total"].to_numpy())
+    out["debt_in"] = out["debt"].shift(1, fill_value=0.0)
+    return out
+
+
+def sleep_series(nights, strain_map, hrv_map=None, rhr_map=None, nap_min=None, short=None):
     """Per-night frame: need, debt, sleep score and its parts.
 
     need         flat personal baseline (cfg.SLEEP_NEED_MIN) plus a small bump
                  the night after a hard day. What debt and recovery-perf are
                  reckoned against.
     debt         a rolling window (see _sleep_debt) over `asleep_total` (main
-                 sleep + that day's naps).
+                 sleep + that day's naps), from debt_ledger().
     score_target need PLUS a capped slice of the debt you carried INTO the
                  night -- the divisor for the SCORE's duration term only, so a
                  flat 7h night lands a clean 90 only when you're caught up.
@@ -774,31 +832,20 @@ def sleep_series(nights, strain_map, hrv_map=None, rhr_map=None, nap_min=None):
     """
     hrv_map = hrv_map or {}
     rhr_map = rhr_map or {}
-    nap_min = nap_min or {}
-
-    # Pre-pass: need + asleep_total per night, so the rolling sleep debt can be
-    # computed before the scoring loop -- tonight's score is judged against the
-    # debt you carried INTO the night, not the debt after tonight is counted.
-    meta = []
-    for n in nights:
-        d = n["end"].normalize()
-        prev = strain_map.get(d - pd.Timedelta(days=1), 0.0)
-        need = cfg.SLEEP_NEED_MIN + min(
-            float(cfg.SLEEP_NEED_HARDDAY_MAX), 3.0 * max(0.0, prev - 10))
-        naps = float(nap_min.get(d, 0.0))
-        meta.append((d, need, n["asleep"] + naps, naps))
-
-    if not meta:
+    if not nights:
         return pd.DataFrame()
-    debt_vec = _sleep_debt(np.array([m[1] for m in meta]),
-                           np.array([m[2] for m in meta]))
-    debt_in = np.concatenate([[0.0], debt_vec[:-1]])        # debt entering each night
+
+    # Worked out before the scoring loop: tonight's score is judged against the
+    # debt you carried INTO the night, not the debt after tonight is counted.
+    ledger = debt_ledger(nights, strain_map, nap_min, short)
 
     rows = []
     bed_hist, wake_hist = [], []
     hrv_hist, rhr_hist, rem_hist, deep_hist = [], [], [], []
-    for i, n in enumerate(nights):
-        d, need, asleep_total, naps = meta[i]
+    for n in nights:
+        d = n["end"].normalize()
+        led = ledger.loc[d]
+        need = float(led["need"])
 
         bed_tod, wake_tod = _tod_since_6pm(n["start"]), _tod_since_6pm(n["end"])
         timing_dev = None
@@ -819,7 +866,7 @@ def sleep_series(nights, strain_map, hrv_map=None, rhr_map=None, nap_min=None):
         # scores clean. A few hours of debt -> ~8-8.5h, so the same 7h drops
         # into the 70s until you either sleep long or pay the debt down.
         score_target = need + min(float(cfg.SLEEP_DEBT_TARGET_CAP),
-                                  cfg.SLEEP_DEBT_TARGET_FRAC * float(debt_in[i]))
+                                  cfg.SLEEP_DEBT_TARGET_FRAC * float(led["debt_in"]))
 
         score, parts, quality, dur_factor = sleep_score(
             n, score_target, timing_dev, rem_base, deep_base,
@@ -828,10 +875,10 @@ def sleep_series(nights, strain_map, hrv_map=None, rhr_map=None, nap_min=None):
 
         rows.append({"date": d, "start": n["start"], "end": n["end"],
                      "asleep": n["asleep"], "in_bed": n["in_bed"],
-                     "nap_min": naps, "asleep_total": asleep_total,
+                     "nap_min": float(led["naps"]), "asleep_total": float(led["asleep_total"]),
                      "efficiency": n["asleep"] / max(n["in_bed"], 1.0),
                      "need": need, "score_target": round(score_target),
-                     "perf": perf, "debt": float(debt_vec[i]),
+                     "perf": perf, "debt": float(led["debt"]),
                      "score": score, "parts": parts,
                      "quality": quality, "dur_factor": dur_factor,
                      **{k.lower(): n["stage_min"].get(k, 0) for k in STAGES}})

@@ -59,7 +59,7 @@ SLEEP_NEED_HARDDAY_MAX = 30             # up to +30 min the night after a hard d
 # The old leaky-bucket accumulator never emptied and pinned near its 10h cap.
 SLEEP_DEBT_WINDOW = 14                   # nights in the rolling window
 SLEEP_DEBT_CAP_MIN = 300                 # 5h -- RISE's "manageable" ceiling
-SLEEP_DEBT_SURPLUS_CREDIT = 0.5          # a night over NEED pays down at half rate
+SLEEP_DEBT_SURPLUS_CREDIT = 0.5          # a night over NEED pays down debt you have, at half rate
 # ...and at most this many minutes per night (after the half rate). Uncapped,
 # one 9.5h weekend night took ~60 min off and debt sat at 0 on 21 of 32 nights
 # (Sep 20 - Oct 21 2026), including after back-to-back 5h49 / 6h12 nights.

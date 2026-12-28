@@ -13,8 +13,33 @@ from . import metrics as mx
 from .ingest import db, load
 
 
-def compute(con=None):
-    """Everything numeric. Importable on its own for a notebook."""
+def sleep_frame(nights_all, nights, strain_map, hrv_map, rhr_map):
+    """The sleep half: need, debt, score and recovery per night. Needs strain
+    for every day in the debt window but no raw heart rate, so old nights can be
+    restated from strain already stored."""
+    sf = mx.sleep_series(nights, strain_map, hrv_map, rhr_map,
+                         mx.nap_credit(nights_all, nights),      # {} if NAPS_COUNT_TOWARD_DEBT is off
+                         mx.short_nights(nights_all, nights))
+    recs = []
+    for i, r in sf.iterrows():
+        hist = sf.iloc[max(0, i - cfg.BASELINE_DAYS):i]["date"]
+        recs.append(mx.recovery(
+            hrv_map.get(r["date"], np.nan),
+            [hrv_map.get(x) for x in hist if hrv_map.get(x) is not None],
+            rhr_map.get(r["date"], np.nan),
+            [rhr_map.get(x) for x in hist if rhr_map.get(x) is not None],
+            r["perf"]))
+    sf["recovery"] = recs
+    return sf
+
+
+def compute(con=None, stored_strain=None):
+    """Everything numeric. Importable on its own for a notebook.
+
+    stored_strain: {date -> strain} from earlier runs. The hourly sync holds
+    only a few days of heart rate, but a night's need depends on the day before
+    it and its debt on the 14 nights up to it. Without this every older night
+    fell back to a flat need. Days computed here win."""
     own = con is None
     con = con if con is not None else db()
     try:
@@ -97,23 +122,15 @@ def compute(con=None):
             hr_all = hr_all[hr_all["day"] > cut]
     strain_df = strain_df.drop(columns=["n", "first"])
 
-    naps = mx.nap_credit(nights_all, nights)   # sleep debt only; {} if cfg.NAPS_COUNT_TOWARD_DEBT is off
-    sf = mx.sleep_series(nights, dict(zip(strain_df["date"], strain_df["strain"])),
-                         hrv_map, rhr_map, naps)
-
-    recs = []
-    for i, r in sf.iterrows():
-        hist = sf.iloc[max(0, i - cfg.BASELINE_DAYS):i]["date"]
-        recs.append(mx.recovery(
-            hrv_map.get(r["date"], np.nan),
-            [hrv_map.get(x) for x in hist if hrv_map.get(x) is not None],
-            rhr_map.get(r["date"], np.nan),
-            [rhr_map.get(x) for x in hist if rhr_map.get(x) is not None],
-            r["perf"]))
-    sf["recovery"] = recs
+    strain_map = {**(stored_strain or {}), **dict(zip(strain_df["date"], strain_df["strain"]))}
+    sf = sleep_frame(nights_all, nights, strain_map, hrv_map, rhr_map)
 
     m = strain_df.merge(sf.drop(columns=["parts"]), on="date", how="left")
     m["recovery"] = m["recovery"].fillna(50)
+    # A night too short to score still owes sleep, so it gets a debt of its own.
+    ledger = mx.debt_ledger(nights, strain_map, mx.nap_credit(nights_all, nights),
+                            mx.short_nights(nights_all, nights))
+    m["debt"] = m["date"].map(ledger["debt"])
     m["target"] = m["recovery"].apply(mx.strain_ceiling)
     return {"m": m, "sf": sf, "nights": nights, "nights_all": nights_all,
             "hr": hr_all, "hrmax": hrmax, "rhr": rhr, "hrv": hrv, "rr": rr,

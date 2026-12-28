@@ -9,7 +9,7 @@
 // renaming it is what actually evicts a stale shell. The fetch handler is
 // network-first, so this should never have mattered -- but "should never" has
 // been wrong three times on this bug, and the eviction is free.
-const SHELL = "pulse-shell-v6";
+const SHELL = "pulse-shell-v7";
 const FILES = ["/", "/index.html", "/app.js", "/charts.js", "/zone.js", "/styles.css", "/manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {

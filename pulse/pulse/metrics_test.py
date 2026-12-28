@@ -190,6 +190,59 @@ def sleep_debt_rolls_and_caps():
 
 
 @case
+def long_nights_do_not_bank_against_later_short_ones():
+    """Extra sleep repays debt you have. With none, it is worth nothing."""
+    need = np.full(8, float(cfg.SLEEP_NEED_MIN))
+    asleep = need.copy()
+    asleep[:7] = 600                                # a week of 10 h nights...
+    asleep[7] = need[7] - 60                        # ...then one an hour short
+    assert mx._sleep_debt(need, asleep)[-1] == 60.0, mx._sleep_debt(need, asleep)
+    # with debt standing, the same long night does repay, and never past zero
+    owes = need[:3].copy(); owes[0] -= 60; owes[1] = 600; owes[2] = 600
+    d = mx._sleep_debt(need[:3], owes)
+    assert d[0] == 60.0 and 0 < d[1] < 30.0 and d[2] == 0.0, d
+
+
+@case
+def debt_does_not_depend_on_how_much_history_is_loaded():
+    """The hourly sync sees ~35 nights, a repair sees them all. Same answer."""
+    rng = np.random.default_rng(3)
+    asleep = rng.normal(cfg.SLEEP_NEED_MIN, 70, 90)
+    need = np.full(90, float(cfg.SLEEP_NEED_MIN))
+    full = mx._sleep_debt(need, asleep)
+    late = mx._sleep_debt(need[55:], asleep[55:])
+    assert np.allclose(full[55 + cfg.SLEEP_DEBT_WINDOW:], late[cfg.SLEEP_DEBT_WINDOW:])
+
+
+@case
+def a_night_under_three_hours_is_still_owed():
+    """2.5 h before a flight: no score, but the shortfall lands in full, the next
+    night carries it, and an afternoon nap that day still counts at half."""
+    base = pd.Timestamp("2026-08-20 23:15:00")
+    nights = [_night(cfg.SLEEP_NEED_MIN, rem=98, deep=88, awake_segs=[1],
+                     start=base + pd.Timedelta(days=i)) for i in range(8)]
+    lost = nights.pop(5)
+    day = lost["end"].normalize()
+    stub = _night(150, rem=20, deep=40, awake_segs=[], start=day + pd.Timedelta(hours=3.8))
+    nap = _night(60, rem=5, deep=10, awake_segs=[], start=day + pd.Timedelta(hours=14))
+    every = nights + [stub, nap]
+    mains = mx.main_sleeps(every)
+    assert mx.short_nights(every, mains) == {day: 150.0}
+    assert mx.nap_minutes(every, mains) == {day: 60.0}, "counted once, not twice"
+    led = mx.debt_ledger(mains, {}, mx.nap_credit(every, mains), mx.short_nights(every, mains))
+    want = cfg.SLEEP_NEED_MIN - 150 - 60 * cfg.NAP_DEBT_CREDIT
+    assert led["debt"][day] == want, (led["debt"][day], want)
+    sf = mx.sleep_series(mains, {}, None, None, mx.nap_credit(every, mains),
+                         mx.short_nights(every, mains))
+    assert day not in set(sf["date"]), "still no score for it"
+    nxt = sf[sf["date"] == day + pd.Timedelta(days=1)].iloc[0]
+    assert nxt["score_target"] > cfg.SLEEP_NEED_MIN + 60, nxt["score_target"]
+    # a lone afternoon nap on a day with no recorded night is not a night
+    only_nap = nights + [nap]
+    assert mx.short_nights(only_nap, mx.main_sleeps(only_nap)) == {}
+
+
+@case
 def strain_ceiling_scales_with_recovery():
     assert mx.strain_ceiling(25) < mx.strain_ceiling(60) < mx.strain_ceiling(95)
     assert 7 <= mx.strain_ceiling(30) <= 10

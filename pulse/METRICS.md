@@ -48,12 +48,26 @@ need = 420 + min(30, 3 · max(0, yesterday_strain − 10))
 for each night i:
     deficit_k  = need_k − asleep_k           for k in the last 14 nights
     contrib_k  = deficit_k            if deficit_k > 0
-               = max(0.5 · deficit_k, −30)   otherwise   (a night over need pays
-                                                      down at half rate, 30 min max)
+               = 0                otherwise; the night repays instead:
+                                  credit = min(0.5 · surplus, 30 min), taken off
+                                  the newest shortfall still owed, then the next
     weight_k   = (14 − age_k) / 14           1.0 for last night … 1/14 for the
                                              14th-oldest
-    debt_i     = clip( Σ weight_k · contrib_k , 0 , 300 )
+    debt_i     = min( Σ weight_k · contrib_k still owed , 300 )
 ```
+
+**Three fixes (Dec 28 2026).** Debt had read too low since the hourly sync went
+to a few days of heart rate on Sep 7:
+
+- *Need was forgotten.* `need` takes the previous day's strain, and strain needs
+  heart rate, so every night older than the sync window fell back to a flat 7 h.
+  66 of the 78 nights owed a hard-day bump had lost it. The sync now reads stored
+  strain back from Supabase (`push._stored_strain`).
+- *Nights under 3 h vanished.* They are not a main sleep, so they had no row in
+  the debt at all. `short_nights()` puts them in, in full. A night with no sleep
+  recorded is still skipped: that is usually a band on the charger.
+- *Surplus was banked.* A long night while caught up went negative inside the sum
+  and hid the next short one. Credit now only repays shortfall that exists.
 
 **Credit is capped (Oct 2026).** Uncapped, debt sat at 0 on 21 of 32 nights
 (Sep 20 – Oct 21 2026), including right after back-to-back 5 h 49 / 6 h 12
@@ -82,7 +96,10 @@ Why this shape (RISE's model + the chronic-sleep-restriction literature):
 
 `main_sleeps()` keeps one session per day (the longest) so a nap can't render
 as "last night" and wreck the stage numbers. Everything it rejects is a nap —
-`nap_sessions()` — and naps are **kept separate from sleep**, with one exception:
+`nap_sessions()` — and naps are **kept separate from sleep**, with one exception.
+(A sleep under 3 h centred before 9 am, on a day with no main sleep, is not a nap
+but a short night: no score, and all of it counts in debt. See `short_nights()`.)
+
 
 - **stored and shown.** Each nap is stored on its civil day (`nights.naps`) and
   the app draws it: the nap bar, its own hypnogram, a labelled block on the

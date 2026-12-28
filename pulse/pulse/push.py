@@ -417,6 +417,24 @@ def _has_offsets(url, key):
     return _HAS_OFFSETS[url]
 
 
+def _stored_strain():
+    """{date -> strain} for every day already in Supabase; see render.compute().
+    Empty without credentials (local/demo runs). A failed read costs one run a
+    few minutes of sleep need, which the next run puts back."""
+    _load_local_env()
+    url = (os.getenv("SUPABASE_URL") or "").rstrip("/").removesuffix("/rest/v1")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
+    if not url or not key:
+        return {}
+    try:
+        rows = _request(url, key, "/rest/v1/nights?select=night,strain"
+                                  "&strain=not.is.null&order=night.desc&limit=400", method="GET") or []
+    except RuntimeError as e:
+        print(f"warning: could not read stored strain: {e}")
+        return {}
+    return {pd.Timestamp(r["night"]): float(r["strain"]) for r in rows}
+
+
 def _stored_history(since):
     """Overnight-HR series for nights already in Supabase, from `since` on:
     (minutes to nadir, nadir bpm, settle minutes), each {night -> value}.
@@ -473,7 +491,7 @@ def build_rows(con=None):
     own = con is None
     con = con if con is not None else ingest.db()
     try:
-        D = render.compute(con)
+        D = render.compute(con, _stored_strain())
         steps = _daily_steps(con)
         workouts = _daily_workouts(con)
         naps = _daily_naps(D)
