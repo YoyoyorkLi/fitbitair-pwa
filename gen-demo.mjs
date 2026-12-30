@@ -80,7 +80,7 @@ const S = {
   deep: [], light: [], rem: [], awake: [], inBed: [], need: [], hrvBaseline: [],
   steps: [], drinks: DRINK.slice(), target: [],
   respRate: [], skinTempDelta: [], respRateDelta: [], rhrDelta: [], bodyLoad: [], loadState: [],
-  hrvDeep: [], hrvDeepBaseline: [], hrvDeepPct: [], nonRemHr: [], spo2Min: [],
+  hrvDeep: [], hrvDeepBaseline: [], hrvDeepPct: [], nonRemHr: [], spo2: [],
   z: [[], [], [], [], []],
   bed: [], wake: [],                                       // minutes-of-day, for the newest night's hypnogram
 };
@@ -141,10 +141,9 @@ for (let i = 0; i < N; i++) {
   const bodyLoad = recoveryLoad(hrv, hrvH.slice(-30), rhr, rhrH.slice(-30),
     rr, rrH.slice(-30), tempNightly - tempBase, 0.45, hrvDeep, hrvDeepH.slice(-30));
   hrvH.push(hrv); rhrH.push(rhr); rrH.push(rr); hrvDeepH.push(hrvDeep);
-  // SpO2 floor: nightly average ~95-96, a low a few points under it (wider on a
-  // drinking night).
-  const spo2Avg = clamp(95.7 - 0.35 * dn + randn(0, 0.5), 92, 98);
-  const spo2Min = r1(clamp(spo2Avg - rand(1.6, 3.2) - 0.5 * dn, 86, spo2Avg));
+  // SpO2: the nightly average, ~95-96.
+  const spo2 = r1(clamp(95.7 - 0.35 * dn + randn(0, 0.5), 92, 98));
+  rand(0, 1);   // was the nightly low; still drawn so every later number holds
   const hrvDeepBase = hrvDeepH.length > 5 ? median(hrvDeepH.slice(-30, -1)) : null;
 
   // Need: flat 7h baseline, plus a little the night after a hard day.
@@ -223,7 +222,7 @@ for (let i = 0; i < N; i++) {
   S.hrvDeepBaseline.push(hrvDeepBase == null ? null : r1(hrvDeepBase));
   S.hrvDeepPct.push(hrvDeepBase == null ? null : Math.round((hrvDeep / hrvDeepBase) * 100));
   S.nonRemHr.push(Math.round(nonRemHr));
-  S.spo2Min.push(spo2Min);
+  S.spo2.push(spo2);
   for (let k = 0; k < 5; k++) S.z[k].push(z[k]);
   S.bed.push(bed); S.wake.push(wake);
 }
@@ -516,9 +515,9 @@ const out = {
   bodyLoad: S.bodyLoad, loadState: S.loadState, skinTempDelta: S.skinTempDelta,
   respRate: S.respRate, respRateDelta: S.respRateDelta, rhrDelta: S.rhrDelta,
   // migration 002 -- the fields the PWA actually renders. non_rem_hr_delta /
-  // spo2_drop / spo2_sd are in Supabase for later but nothing reads them.
+  // spo2_min / spo2_drop / spo2_sd are in Supabase for later but nothing reads them.
   hrvDeep: S.hrvDeep, hrvDeepBaseline: S.hrvDeepBaseline, hrvDeepPct: S.hrvDeepPct,
-  nonRemHr: S.nonRemHr, spo2Min: S.spo2Min,
+  nonRemHr: S.nonRemHr, spo2: S.spo2,
   steps: S.steps, drinks: S.drinks, hrmax: 192,
   curve, hypno, today,
   // per-night detail so the calendars aren't a single lit cell

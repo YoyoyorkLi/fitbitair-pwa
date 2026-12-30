@@ -412,7 +412,9 @@ Pulse already stores as `spo2`:
 The view computes `spo2_drop = spo2 − spo2_min` — how far below the night's own
 average the floor sank, so it needs no historical baseline. A large drop or a
 wide `spo2_sd` is a breathing-disturbance / congestion / altitude signal. Not in
-Recovery Load (yet) — surfaced on the Recovery detail as its own line.
+Recovery Load (yet), and not shown in the app: the Recovery detail charts the
+average (`spo2`), the number Google Health shows. One bad stretch drags the low
+down on an otherwise normal night.
 
 ---
 

@@ -802,12 +802,13 @@ export function sleepColumns(W, D, days) {
   return svg(W, h, p, "Sleep duration and composition over recent nights", "day");
 }
 
-export function sparkline(W, D, vals, color, days, unit) {
+// `max`: a ceiling the axis must not pass, e.g. 100 for blood oxygen.
+export function sparkline(W, D, vals, color, days, unit, max = Infinity) {
   const n = Math.max(1, Math.min(days, D.dates.length));
   const h = 158, x0 = padL(W), x1 = W - padR(W), y0 = 14, y1 = 118, i0 = vals.length - n;
   const v = vals.slice(i0), cl = v.filter(ok);
   if (!cl.length) return svg(W, 92, txt(W / 2, 50, "no data in this window", { anchor: "middle" }), "no data");
-  const lo = Math.min(...cl) * 0.94, hi = Math.max(...cl) * 1.06, s = scales(x0, x1, y0, y1, n, lo, hi);
+  const lo = Math.min(...cl) * 0.94, hi = Math.min(max, Math.max(...cl) * 1.06), s = scales(x0, x1, y0, y1, n, lo, hi);
   let d = "", prev = false, mk = "";
   v.forEach((x, i) => {
     if (!ok(x)) { prev = false; return; }

@@ -643,7 +643,7 @@ function normalize(D) {
   for (const k of ["inBed", "need", "hrvBaseline", "bodyLoad", "loadState",
                    "skinTempDelta", "respRate", "respRateDelta", "rhrDelta",
                    "hrvDeep", "hrvDeepBaseline", "hrvDeepPct", "nonRemHr",
-                   "nonRemHrDelta", "spo2Min"]) D[k] ??= [];
+                   "nonRemHrDelta", "spo2"]) D[k] ??= [];
   // Not indexed by D.dates -- a flat list of the current drinking-night's
   // drinks, so it is not touched by trimInProgressNight below.
   D.tonight ??= [];
@@ -687,7 +687,7 @@ function trimInProgressNight(D) {
                    "inBed", "need", "hrvBaseline", "debt", "score", "recovery", "strain",
                    "steps", "drinks", "target", "curves", "hypnos",
                    "bodyLoad", "loadState", "skinTempDelta", "respRate", "respRateDelta", "rhrDelta",
-                   "hrvDeep", "hrvDeepBaseline", "hrvDeepPct", "nonRemHr", "nonRemHrDelta", "spo2Min",
+                   "hrvDeep", "hrvDeepBaseline", "hrvDeepPct", "nonRemHr", "nonRemHrDelta", "spo2",
                    "workouts", "naps", "drinkTimes", "drinkRows",
                    "nightRows", "nightTimes", "nightFirst", "nightLast"]) {
     if (Array.isArray(D[k])) D[k].pop();
@@ -756,14 +756,16 @@ async function loadLive() {
     bodyLoad, loadState: bodyLoad.map(loadStateOf),
     skinTempDelta: num("skin_temp_delta"), respRate: num("resp_rate"),
     respRateDelta: num("resp_rate_delta"), rhrDelta: num("rhr_delta"),
-    // migration 002: the deep-sleep HRV lens, non-REM HR, SpO2 floor. The view
-    // also carries hrv_deep_rmssd's raw value, non_rem_hr_delta, spo2_drop and
+    // migration 002: the deep-sleep HRV lens, non-REM HR. The view
+    // also carries hrv_deep_rmssd's raw value, non_rem_hr_delta, spo2_min, spo2_drop and
     // spo2_sd (stored for later) and hr_nadir_min_baseline / nadir_delay_min
     // (parked as too noisy -- see METRICS.md); the PWA reads only these.
     hrvDeep: num("hrv_deep_rmssd"), hrvDeepBaseline: num("hrv_deep_baseline"),
     hrvDeepPct: num("hrv_deep_pct_baseline"),
     nonRemHr: num("non_rem_hr"), nonRemHrDelta: num("non_rem_hr_delta"),
-    spo2Min: num("spo2_min"),
+    // The nightly average, the number Google Health shows. Not spo2_min: one bad
+    // stretch drags the low down on an otherwise normal night.
+    spo2: num("spo2"),
     hrmax: Number(last.hrmax) || 192,
     // Per night, not just the newest one: hr_curve and stages are columns on
     // every row of night_summary and are already in this response (select "*"),
@@ -1905,7 +1907,7 @@ function renderDetailBody(kind) {
     const hasRR = Array.isArray(D.respRate) && D.respRate.some(ok);
     const hasDeep = Array.isArray(D.hrvDeepPct) && D.hrvDeepPct.some(ok);
     const hasNonRem = Array.isArray(D.nonRemHr) && D.nonRemHr.some(ok);
-    const hasSpo2Min = Array.isArray(D.spo2Min) && D.spo2Min.some(ok);
+    const hasSpo2 = Array.isArray(D.spo2) && D.spo2.some(ok);
     const deepPct = ok(t.hrvDeepPct) ? Math.round(t.hrvDeepPct) : NaN;
     const rows = loadRows(t);
     const cap = t.loadState === 2 ? 8 : t.loadState === 1 ? 11 : NaN;
@@ -1937,8 +1939,7 @@ function renderDetailBody(kind) {
         "Resting HR measured in stable non-REM sleep — the RHR analogue of the deep-sleep HRV lens.") : ""}
       ${hasTemp ? card(`Skin temperature vs baseline — ${trendDays} nights`, ch.sparkline(W, D, D.skinTempDelta, col("warn"), trendDays, "°C")) : ""}
       ${hasRR ? card(`Respiratory rate — ${trendDays} nights`, ch.sparkline(W, D, D.respRate, col("accent"), trendDays, "br/min")) : ""}
-      ${hasSpo2Min ? card(`Blood-oxygen low — ${trendDays} nights`, ch.sparkline(W, D, D.spo2Min, col("accent"), trendDays, "%"),
-        "The night's lowest SpO₂, from the range the API reports. A low floor or a wide swing points at breathing — congestion, a cold, altitude. Too coarse for an apnea screen.") : ""}
+      ${hasSpo2 ? card(`Blood oxygen — ${trendDays} nights`, ch.sparkline(W, D, D.spo2, col("accent"), trendDays, "%", 100)) : ""}
       ${card(`Sleep Score — ${trendDays} nights`, ch.sparkline(W, D, D.score, col("rem"), trendDays, ""))}`;
   }
 
